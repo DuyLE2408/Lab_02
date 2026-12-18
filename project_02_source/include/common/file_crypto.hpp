@@ -34,20 +34,32 @@ DecryptResult decrypt_stream(std::istream& in, std::ostream& out,
                              std::span<const std::uint8_t> dek, const enc::NoteId& note_id);
 
 // --- Muc tep (envelope): moi note co DEK rieng, DEK duoc boc bang VaultKEK ---
+struct EncryptOptions {
+    bool adaptive_compression = true;   // false = khong bao gio nen (dung de benchmark baseline)
+    bool force_compression = false;     // true = nen mu moi loai tep (baseline "nen mu")
+    int zstd_level = 3;
+    std::uint32_t chunk_size = enc::kDefaultChunk;
+};
 struct EncryptedFile {
     std::vector<std::uint8_t> wrapped_dek;   // nonce|ct|tag, AAD = note_id. Luu o server/DB.
-    EncryptStats stats;
+    EncryptStats stats;                      // stats.plaintext_bytes = so byte dua vao ma hoa (sau nen)
+    std::uint64_t original_bytes = 0;        // kich thuoc tep goc
+    bool compressed = false;
+    std::string gate_reason;                 // ly do Gate quyet dinh nen / khong nen
 };
 EncryptedFile encrypt_file(const std::filesystem::path& in_path,
                            const std::filesystem::path& out_path,
                            std::span<const std::uint8_t> vault_kek,
-                           const enc::NoteId& note_id, std::string_view filename);
+                           const enc::NoteId& note_id, std::string_view filename,
+                           const EncryptOptions& opt = {});
 
 // Ghi vao <out>.part, chi doi ten thanh out_path khi xac thuc xong 100%.
+// Tu giai nen neu header co co kFlagZstd; tran giai nen mac dinh 4 GiB.
 DecryptResult decrypt_file(const std::filesystem::path& in_path,
                            const std::filesystem::path& out_path,
                            std::span<const std::uint8_t> vault_kek,
                            std::span<const std::uint8_t> wrapped_dek,
-                           const enc::NoteId& note_id);
+                           const enc::NoteId& note_id,
+                           std::uint64_t max_decompressed = 4ull << 30);
 
 } // namespace sn

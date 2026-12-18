@@ -7,6 +7,7 @@
 #include "common/aes_gcm.hpp"
 #include "common/random.hpp"
 #include "common/secure_bytes.hpp"
+#include "common/zstd_stream.hpp"
 
 namespace sn {
 
@@ -140,16 +141,48 @@ DecryptResult decrypt_stream(std::istream& in, std::ostream& out,
 
 EncryptedFile encrypt_file(const fs::path& in_path, const fs::path& out_path,
                            std::span<const std::uint8_t> vault_kek, const NoteId& note_id,
-                           std::string_view filename) {
+                           std::string_view filename, const EncryptOptions& opt) {
     std::ifstream in(in_path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open input file");
     SecureBytes dek = random_secure(kAesKeyLen);        // DEK rieng cho tung note
 
     EncryptedFile result;
+    {
+        std::error_code ec;
+        result.original_bytes = fs::file_size(in_path, ec);
+    }
+
+    // Adaptive Compression Gate: xem toi da 4 KB dau tep roi quyet dinh.
+    bool compress = false;
+    if (opt.force_compression) {
+        compress = true;
+        result.gate_reason = "forced";
+    } else if (opt.adaptive_compression) {
+        std::vector<std::uint8_t> head(kGateSampleBytes);
+        in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+        head.resize(static_cast<std::size_t>(in.gcount()));
+        in.clear();
+        in.seekg(0);
+        auto g = adaptive_gate(head, 0.10, opt.zstd_level);
+        compress = g.compress;
+        result.gate_reason = g.reason;
+    } else {
+        result.gate_reason = "compression disabled";
+    }
+    result.compressed = compress;
+
     try {
         std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
         if (!out) throw std::runtime_error("cannot create output file");
-        result.stats = encrypt_stream(in, out, dek.span(), note_id, filename);
+        if (compress) {
+            ZstdCompressBuf cbuf(in, opt.zstd_level);
+            std::istream cin(&cbuf);
+            cin.exceptions(std::ios::badbit);
+            result.stats = encrypt_stream(cin, out, dek.span(), note_id, filename,
+                                          kFlagZstd, opt.chunk_size);
+        } else {
+            result.stats = encrypt_stream(in, out, dek.span(), note_id, filename, 0, opt.chunk_size);
+        }
         out.close();
         if (!out) throw std::runtime_error("write failed");
     } catch (...) {
@@ -163,7 +196,8 @@ EncryptedFile encrypt_file(const fs::path& in_path, const fs::path& out_path,
 
 DecryptResult decrypt_file(const fs::path& in_path, const fs::path& out_path,
                            std::span<const std::uint8_t> vault_kek,
-                           std::span<const std::uint8_t> wrapped_dek, const NoteId& note_id) {
+                           std::span<const std::uint8_t> wrapped_dek, const NoteId& note_id,
+                           std::uint64_t max_decompressed) {
     auto dek_raw = unwrap_key(vault_kek, note_id, wrapped_dek);
     SecureBytes dek{std::span<const std::uint8_t>(dek_raw)};
     if (!dek_raw.empty()) OPENSSL_cleanse(dek_raw.data(), dek_raw.size());
@@ -171,13 +205,29 @@ DecryptResult decrypt_file(const fs::path& in_path, const fs::path& out_path,
     std::ifstream in(in_path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open encrypted file");
 
+    // Doc truoc header de biet tep co nen khong (co nay nam trong AAD nen khong the gia mao).
+    HeaderBytes raw{};
+    if (!read_exact(in, raw.data(), raw.size())) throw FormatError("truncated header");
+    const Header hdr = parse_header(raw);
+    in.clear();
+    in.seekg(0);
+
     fs::path part = out_path;
     part += ".part";
     DecryptResult res;
     try {
         std::ofstream out(part, std::ios::binary | std::ios::trunc);
         if (!out) throw std::runtime_error("cannot create output file");
-        res = decrypt_stream(in, out, dek.span(), note_id);
+        if (hdr.flags & kFlagZstd) {
+            ZstdDecompressBuf dbuf(out, max_decompressed);
+            std::ostream zout(&dbuf);
+            zout.exceptions(std::ios::badbit);       // de nguyen nhan goc (bomb/hong) khong bi nuot
+            res = decrypt_stream(in, zout, dek.span(), note_id);
+            dbuf.finish();
+            res.plaintext_bytes = dbuf.bytes_out();
+        } else {
+            res = decrypt_stream(in, out, dek.span(), note_id);
+        }
         out.close();
         if (!out) throw std::runtime_error("write failed");
     } catch (...) {

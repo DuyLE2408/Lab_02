@@ -6,3 +6,4 @@
 #include "common/hkdf.hpp"
 #include "common/random.hpp"
 #include "common/secure_bytes.hpp"
+#include "common/zstd_stream.hpp"
