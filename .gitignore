@@ -1,0 +1,13 @@
+build/
+*.o
+*.exe
+*.db
+*.db-wal
+*.db-shm
+*.enc
+*.pem
+*.key
+.env
+known_hosts.json
+.vscode/
+.idea/
