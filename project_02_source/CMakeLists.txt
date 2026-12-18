@@ -19,6 +19,8 @@ add_library(crypto_core STATIC
   src/common/random.cpp
   src/common/hkdf.cpp
   src/common/aes_gcm.cpp
+  src/common/enc_format.cpp
+  src/common/file_crypto.cpp
 )
 target_include_directories(crypto_core PUBLIC include)
 target_link_libraries(crypto_core PUBLIC OpenSSL::Crypto)
@@ -30,8 +32,8 @@ endif()
 enable_testing()
 set(TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/unit_tests)
 
-if(GTest_FOUND AND EXISTS ${TEST_DIR}/test_crypto.cpp)
-  add_executable(tests ${TEST_DIR}/test_crypto.cpp)
+if(GTest_FOUND AND EXISTS ${TEST_DIR}/test_crypto.cpp AND EXISTS ${TEST_DIR}/test_file_crypto.cpp)
+  add_executable(tests ${TEST_DIR}/test_crypto.cpp ${TEST_DIR}/test_file_crypto.cpp)
   target_link_libraries(tests PRIVATE crypto_core GTest::gtest GTest::gtest_main)
   add_test(NAME crypto COMMAND tests)
 else()
