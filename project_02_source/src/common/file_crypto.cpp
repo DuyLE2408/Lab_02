@@ -158,12 +158,7 @@ EncryptedFile encrypt_file(const fs::path& in_path, const fs::path& out_path,
         compress = true;
         result.gate_reason = "forced";
     } else if (opt.adaptive_compression) {
-        std::vector<std::uint8_t> head(kGateSampleBytes);
-        in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
-        head.resize(static_cast<std::size_t>(in.gcount()));
-        in.clear();
-        in.seekg(0);
-        auto g = adaptive_gate(head, 0.10, opt.zstd_level);
+        auto g = adaptive_gate_stream(in, result.original_bytes, 0.10, opt.zstd_level);
         compress = g.compress;
         result.gate_reason = g.reason;
     } else {

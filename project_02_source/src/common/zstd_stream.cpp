@@ -17,37 +17,95 @@ bool starts_with(std::span<const std::uint8_t> d, std::initializer_list<std::uin
 }
 }
 
-GateResult adaptive_gate(std::span<const std::uint8_t> head, double min_gain, int level) {
+namespace {
+
+struct Magic { std::initializer_list<std::uint8_t> m; std::size_t off; const char* name; bool definite; };
+// definite = true  : dinh dang luon da nen -> bo qua ngay.
+// definite = false : chi la goi y (PDF co the co nhieu phan van ban) -> van phai nen thu mau.
+const Magic kMagics[] = {
+    {{'%', 'P', 'D', 'F'}, 0, "PDF", false},
+    {{'P', 'K', 0x03, 0x04}, 0, "ZIP/DOCX/XLSX/PPTX", true},
+    {{0x89, 'P', 'N', 'G'}, 0, "PNG", true},
+    {{0xFF, 0xD8, 0xFF}, 0, "JPEG", true},
+    {{0x1F, 0x8B}, 0, "gzip", true},
+    {{0x28, 0xB5, 0x2F, 0xFD}, 0, "zstd", true},
+    {{'B', 'Z', 'h'}, 0, "bzip2", true},
+    {{0xFD, '7', 'z', 'X', 'Z', 0x00}, 0, "xz", true},
+    {{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}, 0, "7z", true},
+    {{'R', 'a', 'r', '!'}, 0, "rar", true},
+    {{'f', 't', 'y', 'p'}, 4, "MP4/MOV", true},
+    {{'O', 'g', 'g', 'S'}, 0, "Ogg", true},
+    {{'I', 'D', '3'}, 0, "MP3", true},
+};
+
+const Magic* match_magic(std::span<const std::uint8_t> head) {
+    for (const auto& k : kMagics)
+        if (starts_with(head, k.m, k.off)) return &k;
+    return nullptr;
+}
+
+// Nen thu cac mau, tra ve (tong goc, tong sau nen).
+bool sample_ratio(const std::vector<std::vector<std::uint8_t>>& samples, int level, double& ratio) {
+    std::size_t orig = 0, comp = 0;
+    for (const auto& s : samples) {
+        if (s.empty()) continue;
+        std::vector<std::uint8_t> buf(ZSTD_compressBound(s.size()));
+        const std::size_t c = ZSTD_compress(buf.data(), buf.size(), s.data(), s.size(), level);
+        if (ZSTD_isError(c)) return false;
+        orig += s.size();
+        comp += c;
+    }
+    if (orig == 0) return false;
+    ratio = static_cast<double>(comp) / static_cast<double>(orig);
+    return true;
+}
+
+GateResult decide(std::span<const std::uint8_t> head, const std::vector<std::vector<std::uint8_t>>& samples,
+                  double min_gain, int level) {
     GateResult r;
     if (head.empty()) { r.reason = "empty file"; return r; }
-
-    struct Magic { std::initializer_list<std::uint8_t> m; std::size_t off; const char* name; };
-    static const Magic kCompressed[] = {
-        {{'%', 'P', 'D', 'F'}, 0, "PDF"},
-        {{'P', 'K', 0x03, 0x04}, 0, "ZIP/DOCX/XLSX/PPTX"},
-        {{0x89, 'P', 'N', 'G'}, 0, "PNG"},
-        {{0xFF, 0xD8, 0xFF}, 0, "JPEG"},
-        {{0x1F, 0x8B}, 0, "gzip"},
-        {{0x28, 0xB5, 0x2F, 0xFD}, 0, "zstd"},
-        {{'B', 'Z', 'h'}, 0, "bzip2"},
-        {{0xFD, '7', 'z', 'X', 'Z', 0x00}, 0, "xz"},
-        {{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}, 0, "7z"},
-        {{'R', 'a', 'r', '!'}, 0, "rar"},
-        {{'f', 't', 'y', 'p'}, 4, "MP4/MOV"},
-        {{'O', 'g', 'g', 'S'}, 0, "Ogg"},
-        {{'I', 'D', '3'}, 0, "MP3"},
-    };
-    for (const auto& k : kCompressed)
-        if (starts_with(head, k.m, k.off)) { r.reason = k.name; return r; }
-
-    // Nen thu mau dau
-    std::vector<std::uint8_t> buf(ZSTD_compressBound(head.size()));
-    const std::size_t c = ZSTD_compress(buf.data(), buf.size(), head.data(), head.size(), level);
-    if (ZSTD_isError(c)) { r.reason = "sample compression failed"; return r; }
-    r.sample_ratio = static_cast<double>(c) / static_cast<double>(head.size());
-    if (r.sample_ratio <= 1.0 - min_gain) { r.compress = true; r.reason = "sample compresses well"; }
+    if (const Magic* k = match_magic(head); k && k->definite) { r.reason = k->name; return r; }
+    double ratio = 1.0;
+    if (!sample_ratio(samples, level, ratio)) { r.reason = "sample compression failed"; return r; }
+    r.sample_ratio = ratio;
+    if (ratio <= 1.0 - min_gain) { r.compress = true; r.reason = "sample compresses well"; }
     else r.reason = "sample does not compress";
     return r;
+}
+
+} // namespace
+
+GateResult adaptive_gate(std::span<const std::uint8_t> head, double min_gain, int level) {
+    std::vector<std::vector<std::uint8_t>> samples(1, std::vector<std::uint8_t>(head.begin(), head.end()));
+    return decide(head, samples, min_gain, level);
+}
+
+GateResult adaptive_gate_stream(std::istream& in, std::uint64_t size, double min_gain, int level) {
+    auto read_at = [&](std::uint64_t off, std::size_t n) {
+        std::vector<std::uint8_t> v(n);
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(off));
+        in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n));
+        v.resize(static_cast<std::size_t>(in.gcount()));
+        return v;
+    };
+    // Dau tep chi dung de xem magic. Viec uoc luong ty le nen dung 4 mau rai deu toan tep
+    // (o 1/8, 3/8, 5/8, 7/8) de khong thien lech ve phia phan dau tep.
+    const std::vector<std::uint8_t> head = read_at(0, kGateSampleBytes);
+    std::vector<std::vector<std::uint8_t>> samples;
+    constexpr std::uint64_t kPoints = 4;
+    if (size <= kPoints * kGateSampleBytes) {
+        samples.push_back(head.size() >= size ? head : read_at(0, static_cast<std::size_t>(size)));
+    } else {
+        for (std::uint64_t i = 0; i < kPoints; ++i) {
+            std::uint64_t off = size / (2 * kPoints) * (2 * i + 1);
+            if (off + kGateSampleBytes > size) off = size - kGateSampleBytes;
+            samples.push_back(read_at(off, kGateSampleBytes));
+        }
+    }
+    in.clear();
+    in.seekg(0);
+    return decide(head, samples, min_gain, level);
 }
 
 // ---------------- ZstdCompressBuf ----------------

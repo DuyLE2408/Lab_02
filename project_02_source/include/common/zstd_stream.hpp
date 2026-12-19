@@ -22,6 +22,12 @@ struct GateResult {
 //   (2) nen thu mau khong giam du `min_gain` (mac dinh 10%).
 GateResult adaptive_gate(std::span<const std::uint8_t> head, double min_gain = 0.10, int level = 3);
 
+// Ban doc theo tep: chi quyet dinh "da nen san" bang magic voi cac dinh dang CHAC CHAN da nen
+// (ZIP/DOCX, PNG, JPEG, gzip, MP4...). Voi cac tep con lai (ke ca PDF) nen thu mau o 4 vi tri
+// (1/8, 3/8, 5/8, 7/8 cua tep) vi noi dung co the tron lan phan co cau truc de nen va phan da nen.
+// Tra ve vi tri doc ve 0.
+GateResult adaptive_gate_stream(std::istream& in, std::uint64_t size, double min_gain = 0.10, int level = 3);
+
 inline constexpr std::size_t kGateSampleBytes = 4096;
 inline constexpr std::uint64_t kDefaultMaxDecompressed = 4ull << 30;   // tran 4 GiB: chong decompression bomb
 

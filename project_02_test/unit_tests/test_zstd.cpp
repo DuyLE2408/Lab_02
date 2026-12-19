@@ -55,12 +55,19 @@ TEST(Gate, SkipsRandomData) {
     auto r = random_string(4096);
     EXPECT_FALSE(adaptive_gate(sp(r)).compress);
 }
+TEST(Gate, PdfMagicAloneIsNotDecisive) {
+    // PDF co the chua nhieu phan van ban (cau truc object) -> van phai nen thu mau.
+    auto text_pdf = std::string("%PDF-1.7\n") + text_string(4000);
+    EXPECT_TRUE(adaptive_gate(sp(text_pdf)).compress);
+    auto packed_pdf = std::string("%PDF-1.7\n") + random_string(4000);
+    EXPECT_FALSE(adaptive_gate(sp(packed_pdf)).compress);
+}
 TEST(Gate, SkipsEmpty) { EXPECT_FALSE(adaptive_gate({}).compress); }
 
 TEST(Gate, SkipsAlreadyCompressedFormatsByMagic) {
     // Phan noi dung van la text rat de nen, nhung magic bytes phai thang.
     const std::string body = text_string(2000);
-    for (const std::string& magic : {std::string("%PDF-1.7\n"), std::string("PK\x03\x04", 4),
+    for (const std::string& magic : {std::string("PK\x03\x04", 4),
                                     std::string("\x89PNG\r\n\x1a\n", 8), std::string("\xFF\xD8\xFF\xE0", 4),
                                     std::string("\x1F\x8B\x08", 3)}) {
         auto data = magic + body;
@@ -160,11 +167,29 @@ TEST_F(ZstdFile, RandomDataIsNotCompressed) {
     // Khong nen: chi ton overhead ma hoa (rat nho), khong phinh to.
     EXPECT_LT(fs::file_size(dir / "n.enc"), r.size() + r.size() / 100 + 200);
 }
-TEST_F(ZstdFile, PdfAndDocxMagicSkipCompression) {
-    auto pdf = std::string("%PDF-1.7\n") + text_string(100000);
-    EXPECT_FALSE(roundtrip(pdf).compressed);
-    auto docx = std::string("PK\x03\x04", 4) + text_string(100000);
+TEST_F(ZstdFile, PdfDecidedBySamplingNotByMagic) {
+    // PDF "da nen": noi dung ngau nhien -> bo qua nen.
+    EXPECT_FALSE(roundtrip(std::string("%PDF-1.7\n") + random_string(200000)).compressed);
+    // PDF co nhieu van ban (nhu PDF thuc: cau truc + stream da nen xen ke) -> van nen duoc.
+    std::string mixed = "%PDF-1.7\n";
+    for (int i = 0; i < 20; ++i) mixed += text_string(20000) + random_string(10000);
+    auto ef = roundtrip(mixed);
+    EXPECT_TRUE(ef.compressed);
+    EXPECT_LT(fs::file_size(dir / "n.enc"), mixed.size());
+}
+TEST_F(ZstdFile, ZipDocxMagicAlwaysSkipsCompression) {
+    auto docx = std::string("PK\x03\x04", 4) + text_string(100000);   // magic chac chan da nen
     EXPECT_FALSE(roundtrip(docx).compressed);
+}
+TEST_F(ZstdFile, MultiPointSamplingBeatsHeadOnly) {
+    // 4 KB dau de nen nhung phan con lai ngau nhien: chi nhin dau se nen sai (ton CPU, khong loi).
+    auto head_text_rest_random = text_string(4096) + random_string(400000);
+    auto a = roundtrip(head_text_rest_random);
+    EXPECT_FALSE(a.compressed) << a.gate_reason;
+    // Nguoc lai: 4 KB dau ngau nhien nhung phan lon la van ban: chi nhin dau se bo lo.
+    auto head_random_rest_text = random_string(4096) + text_string(400000);
+    auto b = roundtrip(head_random_rest_text);
+    EXPECT_TRUE(b.compressed) << b.gate_reason;
 }
 TEST_F(ZstdFile, EmptyAndTinyFiles) {
     EXPECT_FALSE(roundtrip("").compressed);
