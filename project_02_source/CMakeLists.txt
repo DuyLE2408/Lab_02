@@ -51,3 +51,13 @@ else()
 endif()
 
 # server, client: them khi co file nguon (TV2/TV3/TV4)
+
+# ---------------- Benchmark TV1 (khong nam trong ctest) ----------------
+set(BENCH_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/scripts/bench_tv1.cpp)
+if(EXISTS ${BENCH_SRC})
+  add_executable(bench_tv1 ${BENCH_SRC})
+  target_link_libraries(bench_tv1 PRIVATE storage_core crypto_core)
+  if(WIN32)
+    target_link_libraries(bench_tv1 PRIVATE psapi)
+  endif()
+endif()
