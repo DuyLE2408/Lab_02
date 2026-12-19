@@ -10,7 +10,7 @@ add_compile_options(-Wall -Wextra -Wpedantic -fstack-protector-strong)
 find_package(OpenSSL REQUIRED)
 # Cac thu vien duoi day duoc dung boi server/client/test; bat buoc khi co code dung chung.
 find_package(SQLite3 QUIET)
-find_package(nlohmann_json QUIET)
+find_package(nlohmann_json REQUIRED)
 find_package(GTest QUIET)
 find_library(ZSTD_LIB zstd REQUIRED)
 find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
@@ -31,13 +31,20 @@ if(WIN32)
   target_link_libraries(crypto_core PUBLIC ws2_32 crypt32)
 endif()
 
+# ---------------- storage_core: Blob Storage (server) + Local Vault (client), TV1 ----------------
+add_library(storage_core STATIC
+  src/server/blob_storage.cpp
+  src/client/vault.cpp
+)
+target_link_libraries(storage_core PUBLIC crypto_core nlohmann_json::nlohmann_json)
+
 # ---------------- Tests ----------------
 enable_testing()
 set(TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/unit_tests)
 
-if(GTest_FOUND AND EXISTS ${TEST_DIR}/test_crypto.cpp AND EXISTS ${TEST_DIR}/test_file_crypto.cpp AND EXISTS ${TEST_DIR}/test_zstd.cpp)
-  add_executable(tests ${TEST_DIR}/test_crypto.cpp ${TEST_DIR}/test_file_crypto.cpp ${TEST_DIR}/test_zstd.cpp)
-  target_link_libraries(tests PRIVATE crypto_core GTest::gtest GTest::gtest_main)
+if(GTest_FOUND AND EXISTS ${TEST_DIR}/test_crypto.cpp AND EXISTS ${TEST_DIR}/test_file_crypto.cpp AND EXISTS ${TEST_DIR}/test_zstd.cpp AND EXISTS ${TEST_DIR}/test_storage.cpp)
+  add_executable(tests ${TEST_DIR}/test_crypto.cpp ${TEST_DIR}/test_file_crypto.cpp ${TEST_DIR}/test_zstd.cpp ${TEST_DIR}/test_storage.cpp)
+  target_link_libraries(tests PRIVATE storage_core crypto_core GTest::gtest GTest::gtest_main)
   add_test(NAME crypto COMMAND tests)
 else()
   message(WARNING "GoogleTest not found: target 'tests' is skipped")
