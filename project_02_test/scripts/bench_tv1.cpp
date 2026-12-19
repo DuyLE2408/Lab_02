@@ -1,5 +1,5 @@
 // Benchmark A/B cho TV1. Chay:  bench_tv1 all [--mem-mb 200] [--share-mb 50] [--comp-mb 20]
-//                                              [--text file.txt] [--pdf file.pdf] [--runs 3] [--tmp D:/thu_muc_tam]
+//                                              [--text file.txt] [--pdf file.pdf] [--packed file.docx|zip|jpg] [--runs 3] [--tmp D:/thu_muc_tam]
 // Tra ve bang Markdown de dan vao bao cao. RAM dinh duoc do trong tien trinh con rieng cho tung phuong an.
 #ifdef _WIN32
 #  define NOMINMAX
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
         return child_mode(argv[1], argv[2]);
 
     int mem_mb = 200, share_mb = 50, comp_mb = 20, runs = 3;
-    fs::path text_file, pdf_file, tmp_root = fs::temp_directory_path();
+    fs::path text_file, pdf_file, packed_file, tmp_root = fs::temp_directory_path();
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -181,10 +181,11 @@ int main(int argc, char** argv) {
         else if (a == "--runs") runs = std::max(1, std::atoi(next().c_str()));
         else if (a == "--text") text_file = next();
         else if (a == "--pdf") pdf_file = next();
+        else if (a == "--packed") packed_file = next();
         else if (a == "--tmp") tmp_root = next();
     }
     if (argc < 2 || std::string(argv[1]) != "all") {
-        std::cerr << "Usage: bench_tv1 all [--mem-mb N] [--share-mb N] [--comp-mb N] [--runs N] [--text f] [--pdf f] [--tmp dir]\n";
+        std::cerr << "Usage: bench_tv1 all [--mem-mb N] [--share-mb N] [--comp-mb N] [--runs N] [--text f] [--pdf f] [--packed f] [--tmp dir]\n";
         return 1;
     }
 
@@ -312,6 +313,11 @@ int main(int argc, char** argv) {
         };
         row("van ban", tf);
         row("pdf", pf);
+        if (!packed_file.empty()) {
+            row("da nen san (" + packed_file.extension().string() + ")", packed_file);
+        } else {
+            std::cout << "\n- Chua co tep da nen san: them `--packed <file.docx|zip|jpg>` de do truong hop Gate co loi nhat.\n";
+        }
         std::cout << "\n";
     }
 
