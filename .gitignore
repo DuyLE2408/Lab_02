@@ -1,4 +1,8 @@
 build/
+certs/
+data/
+project_02_report/report_tv2.md
+project_02_report/report_tv2.pdf
 *.o
 *.exe
 *.db
