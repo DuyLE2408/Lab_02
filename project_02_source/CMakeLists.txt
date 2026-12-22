@@ -15,7 +15,7 @@ find_package(GTest QUIET)
 find_library(ZSTD_LIB zstd REQUIRED)
 find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
 
-# ---------------- libcrypto_core (TV1 + TV2) ----------------
+# ---------------- libcrypto_core (TV1 + TV2 + TV3) ----------------
 add_library(crypto_core STATIC
   src/common/random.cpp
   src/common/hkdf.cpp
@@ -25,6 +25,7 @@ add_library(crypto_core STATIC
   src/common/enc_format.cpp
   src/common/file_crypto.cpp
   src/common/zstd_stream.cpp
+  src/common/e2ee_core.cpp
 )
 target_include_directories(crypto_core PUBLIC include)
 target_include_directories(crypto_core PUBLIC ${ZSTD_INCLUDE_DIR})
@@ -79,7 +80,7 @@ enable_testing()
 set(TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/unit_tests)
 
 if(GTest_FOUND AND EXISTS ${TEST_DIR}/test_crypto.cpp AND EXISTS ${TEST_DIR}/test_file_crypto.cpp AND EXISTS ${TEST_DIR}/test_zstd.cpp AND EXISTS ${TEST_DIR}/test_storage.cpp)
-  add_executable(tests ${TEST_DIR}/test_crypto.cpp ${TEST_DIR}/test_file_crypto.cpp ${TEST_DIR}/test_zstd.cpp ${TEST_DIR}/test_storage.cpp)
+  add_executable(tests ${TEST_DIR}/test_crypto.cpp ${TEST_DIR}/test_file_crypto.cpp ${TEST_DIR}/test_zstd.cpp ${TEST_DIR}/test_storage.cpp ${TEST_DIR}/test_e2ee.cpp)
   target_link_libraries(tests PRIVATE storage_core crypto_core GTest::gtest GTest::gtest_main)
   add_test(NAME crypto COMMAND tests)
 else()
@@ -91,12 +92,27 @@ if(GTest_FOUND AND SQLite3_FOUND AND EXISTS ${TEST_DIR}/test_auth.cpp AND EXISTS
     ${TEST_DIR}/test_auth.cpp
     ${TEST_DIR}/test_jwt.cpp
     ${TEST_DIR}/test_server_auth.cpp
+    ${TEST_DIR}/test_e2ee_server.cpp
   )
   target_link_libraries(tests_tv2 PRIVATE server_core storage_core crypto_core GTest::gtest GTest::gtest_main)
   add_test(NAME auth_and_server COMMAND tests_tv2)
 endif()
 
-# client: them khi co file nguon (TV3/TV4)
+# ---------------- client CLI: secnote (TV3: E2EE share-user, open, vault) ----------------
+add_executable(secnote src/client/main.cpp)
+target_compile_definitions(secnote PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+target_include_directories(secnote PRIVATE include)
+target_include_directories(secnote SYSTEM PRIVATE third_party)
+target_link_libraries(secnote PRIVATE
+  storage_core
+  crypto_core
+  OpenSSL::SSL
+  OpenSSL::Crypto
+  nlohmann_json::nlohmann_json
+)
+if(WIN32)
+  target_link_libraries(secnote PRIVATE ws2_32 crypt32)
+endif()
 
 # ---------------- Benchmark TV1 (khong nam trong ctest) ----------------
 set(BENCH_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/scripts/bench_tv1.cpp)
@@ -113,4 +129,11 @@ set(BENCH_TV2_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/scripts/bench_t
 if(SQLite3_FOUND AND EXISTS ${BENCH_TV2_SRC})
   add_executable(bench_tv2 ${BENCH_TV2_SRC})
   target_link_libraries(bench_tv2 PRIVATE server_core crypto_core)
+endif()
+
+# ---------------- Benchmark TV3 (khong nam trong ctest) ----------------
+set(BENCH_TV3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/scripts/bench_tv3.cpp)
+if(EXISTS ${BENCH_TV3_SRC})
+  add_executable(bench_tv3 ${BENCH_TV3_SRC})
+  target_link_libraries(bench_tv3 PRIVATE crypto_core)
 endif()

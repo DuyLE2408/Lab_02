@@ -48,6 +48,32 @@ enum class CreateUserStatus {
     DuplicateUsername
 };
 
+// --- TV3 (E2EE): One-Time PreKey record ---
+struct PreKeyRecord {
+    std::string opk_id;                    // hex 8 chars (4B uint32)
+    std::int64_t user_id = 0;
+    std::vector<std::uint8_t> x25519_opk_pub;
+    std::vector<std::uint8_t> opk_sig;
+    bool consumed = false;
+};
+
+// --- TV3 (E2EE): Share record ---
+struct ShareRecord {
+    std::string share_id;
+    std::string note_id;
+    std::int64_t owner_id = 0;
+    std::string mode;                      // "URL" hoac "E2EE"
+    std::optional<std::int64_t> target_user_id;
+    std::vector<std::uint8_t> wrapped_dek; // EncryptedDekEnvelope serialized
+    std::vector<std::uint8_t> eph_pub;
+    std::string opk_id;
+    bool require_auth = false;
+    std::int64_t expires_at = 0;
+    std::int64_t max_views = 0;
+    std::int64_t view_count = 0;
+    bool revoked = false;
+};
+
 // Lop Database quan ly pool ket noi SQLite3 WAL + cache Prepared Statements.
 class Database {
 public:
@@ -68,6 +94,24 @@ public:
     std::optional<NoteRecord> find_note(std::string_view note_id);
     // Xoa mem note + xoa wrapped_dek_owner (crypto-shredding) + revoke share_links lien quan.
     bool soft_delete_note(std::string_view note_id, std::int64_t owner_id);
+
+    // --- PreKeys (TV3) ---
+    // Upload mot lo opk: INSERT OR IGNORE. Tra ve so luong da chen thanh cong.
+    int upload_opk_batch(std::int64_t user_id,
+                         const std::vector<PreKeyRecord>& opks);
+    // Lay 1 opk chua consumed cua user (chon opk_id be nhat).
+    std::optional<PreKeyRecord> take_unconsumed_opk(std::int64_t user_id);
+    // Danh dau opk da dung (consumed=1). Tra ve false neu khong ton tai.
+    bool consume_opk(std::string_view opk_id, std::int64_t user_id);
+    // Dem so opk con lai chua consumed cua user.
+    std::int64_t count_unconsumed_opks(std::int64_t user_id);
+
+    // --- Shares (TV3/TV4) ---
+    bool create_share(const ShareRecord& share);
+    std::optional<ShareRecord> find_share(std::string_view share_id);
+    // Lay danh sach share nhan duoc (mode='E2EE', target_user_id=user_id, chua revoked).
+    std::vector<ShareRecord> list_received_shares(std::int64_t user_id);
+    bool revoke_share(std::string_view share_id, std::int64_t owner_id);
 
     // Kiem tra trang thai WAL mode (phuc vu unit test & chan doan).
     std::string journal_mode();

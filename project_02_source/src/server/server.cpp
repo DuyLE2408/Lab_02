@@ -17,6 +17,7 @@
 #include "common/hex.hpp"
 #include "common/hmac.hpp"
 #include "common/random.hpp"
+#include "common/e2ee_core.hpp"
 
 namespace sn {
 
@@ -339,6 +340,35 @@ void SecNoteServer::register_routes() {
                     [this](const httplib::Request& req, httplib::Response& res) {
         handle_delete_note(req, res);
     });
+
+    // ============ TV3: E2EE routes ============
+    // Upload lo One-Time PreKey moi (JWT bat buoc)
+    server_->Post("/api/keys/opk", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_upload_opk(req, res);
+    });
+    // Lay PreKey bundle cua mot user (de Alice chia se E2EE)
+    server_->Get(R"(/api/keys/([A-Za-z0-9._-]{3,64})/bundle)",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+        handle_get_key_bundle(req, res);
+    });
+    // Tao share E2EE (Alice -> Bob)
+    server_->Post("/api/shares/e2ee", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_create_e2ee_share(req, res);
+    });
+    // Danh sach share ma Bob nhan duoc
+    server_->Get("/api/shares/received", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_list_received_shares(req, res);
+    });
+    // Chi tiet 1 share (de Bob lay envelope + eph_pub)
+    server_->Get(R"(/api/shares/([A-Za-z0-9._-]{3,64}))",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+        handle_get_share(req, res);
+    });
+    // Tai file .enc cua share E2EE (cho nguoi nhan hoac chu so huu)
+    server_->Get(R"(/api/shares/([A-Za-z0-9._-]{3,64})/blob)",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+        handle_get_share_blob(req, res);
+    });
 }
 
 // ---------------- Auth Handlers ----------------
@@ -523,6 +553,16 @@ void SecNoteServer::handle_login(const httplib::Request& req, httplib::Response&
             {"token_type", "Bearer"},
             {"expires_in", jwt_.access_ttl()}
         };
+        // Them cac khoa E2EE cua TV3 nguoi dung dang dang nhap (neu da duoc register)
+        if (!user->ed25519_pub.empty()) {
+            resp["identity_pub"] = to_hex(user->ed25519_pub);
+        }
+        if (!user->x25519_spk_pub.empty()) {
+            resp["spk_pub"] = to_hex(user->x25519_spk_pub);
+        }
+        if (!user->spk_sig.empty()) {
+            resp["spk_sig"] = to_hex(user->spk_sig);
+        }
         if (!user->enc_priv_bundle.empty()) {
             resp["enc_priv_bundle"] = to_hex(user->enc_priv_bundle);
         }
@@ -706,6 +746,384 @@ void SecNoteServer::handle_delete_note(const httplib::Request& req, httplib::Res
         send_json(res, 200, nlohmann::json{{"status", "deleted"}, {"note_id", normalized_id}});
     } catch (const std::exception&) {
         send_error(res, 500, "Failed to delete note");
+    }
+}
+
+// ============================================================================
+// TV3: E2EE Handlers
+// ============================================================================
+
+void SecNoteServer::handle_upload_opk(const httplib::Request& req, httplib::Response& res) {
+    auto claims = authenticate(req, res);
+    if (!claims) return;
+
+    try {
+        const auto body = nlohmann::json::parse(req.body);
+        if (!body.is_object() || !body.contains("opks") || !body["opks"].is_array()) {
+            send_error(res, 400, "Missing 'opks' array");
+            return;
+        }
+
+        std::vector<PreKeyRecord> batch;
+        for (const auto& item : body["opks"]) {
+            if (!item.is_object() || !item.contains("opk_id") || !item["opk_id"].is_string() ||
+                !item.contains("pub") || !item["pub"].is_string() ||
+                !item.contains("sig") || !item["sig"].is_string()) {
+                send_error(res, 400, "Each opk needs opk_id (hex), pub (hex), sig (hex)");
+                return;
+            }
+            const auto opk_id = item["opk_id"].get<std::string>();
+            if (opk_id.size() != 8) {  // 4 byte -> 8 hex
+                send_error(res, 400, "opk_id must be 8 hex chars (32-bit)");
+                return;
+            }
+            auto pub = from_hex(item["pub"].get<std::string>());
+            auto sig = from_hex(item["sig"].get<std::string>());
+            if (!pub || pub->size() != 32 || !sig || sig->size() != 64) {
+                send_error(res, 400, "pub must be 32 bytes, sig must be 64 bytes");
+                return;
+            }
+            PreKeyRecord rec;
+            rec.opk_id = opk_id;
+            rec.user_id = claims->user_id;
+            rec.x25519_opk_pub = *pub;
+            rec.opk_sig = *sig;
+            batch.push_back(std::move(rec));
+        }
+
+        if (batch.empty()) {
+            send_error(res, 400, "opks array is empty");
+            return;
+        }
+        if (batch.size() > 100) {
+            send_error(res, 400, "Too many OPKs (max 100)");
+            return;
+        }
+
+        const int inserted = db_.upload_opk_batch(claims->user_id, batch);
+        send_json(res, 201, nlohmann::json{
+            {"inserted", inserted},
+            {"total_unconsumed", db_.count_unconsumed_opks(claims->user_id)}
+        });
+    } catch (const nlohmann::json::exception&) {
+        send_error(res, 400, "Malformed JSON body");
+    } catch (const std::exception&) {
+        send_error(res, 500, "Internal server error");
+    }
+}
+
+void SecNoteServer::handle_get_key_bundle(const httplib::Request& req, httplib::Response& res) {
+    const std::string username = req.matches[1];
+
+    try {
+        const auto user = db_.find_user_by_username(username);
+        if (!user) {
+            send_error(res, 404, "User not found");
+            return;
+        }
+        if (user->ed25519_pub.empty() || user->x25519_spk_pub.empty() ||
+            user->spk_sig.empty()) {
+            send_error(res, 404, "User has no E2EE keys registered");
+            return;
+        }
+
+        // Lay 1 OPK chua consumed (server cap phat; client se consume sau khi dung)
+        auto opk = db_.take_unconsumed_opk(user->id);
+        if (!opk) {
+            send_error(res, 409, "User has no available one-time prekeys");
+            return;
+        }
+
+        send_json(res, 200, nlohmann::json{
+            {"username", user->username},
+            {"identity_pub", to_hex(user->ed25519_pub)},
+            {"spk_pub", to_hex(user->x25519_spk_pub)},
+            {"spk_sig", to_hex(user->spk_sig)},
+            {"opk_id", opk->opk_id},
+            {"opk_pub", to_hex(opk->x25519_opk_pub)},
+            {"opk_sig", to_hex(opk->opk_sig)}
+        });
+    } catch (const std::exception&) {
+        send_error(res, 500, "Internal server error");
+    }
+}
+
+void SecNoteServer::handle_create_e2ee_share(const httplib::Request& req, httplib::Response& res) {
+    auto claims = authenticate(req, res);
+    if (!claims) return;
+
+    try {
+        const auto body = nlohmann::json::parse(req.body);
+        if (!body.is_object() ||
+            !body.contains("note_id") || !body["note_id"].is_string() ||
+            !body.contains("target_username") || !body["target_username"].is_string() ||
+            !body.contains("envelope") || !body["envelope"].is_object() ||
+            !body.contains("expires_at") || !body["expires_at"].is_number_integer()) {
+            send_error(res, 400,
+                       "Missing fields: note_id, target_username, envelope, expires_at");
+            return;
+        }
+
+        const std::string note_id_hex = body["note_id"].get<std::string>();
+        enc::NoteId note_id{};
+        if (!BlobStorage::parse_note_id(note_id_hex, note_id)) {
+            send_error(res, 400, "Invalid note_id");
+            return;
+        }
+        const std::string normalized_id = BlobStorage::note_id_to_hex(note_id);
+
+        // Kiem tra note ton tai va thuoc ve Alice
+        const auto note = db_.find_note(normalized_id);
+        if (!note) {
+            send_error(res, 404, "Note not found");
+            return;
+        }
+        if (note->owner_id != claims->user_id) {
+            send_error(res, 403, "Forbidden");
+            return;
+        }
+
+        // Kiem tra target user ton tai
+        const std::string target_username = body["target_username"].get<std::string>();
+        const auto target = db_.find_user_by_username(target_username);
+        if (!target) {
+            send_error(res, 404, "Target user not found");
+            return;
+        }
+
+        // Doc envelope (serialized bytes cua EncryptedDekEnvelope)
+        const auto& env_json = body["envelope"];
+        if (!env_json.contains("eph_pub") || !env_json["eph_pub"].is_string() ||
+            !env_json.contains("opk_id") || !env_json["opk_id"].is_string() ||
+            !env_json.contains("nonce") || !env_json["nonce"].is_string() ||
+            !env_json.contains("ct") || !env_json["ct"].is_string() ||
+            !env_json.contains("tag") || !env_json["tag"].is_string()) {
+            send_error(res, 400, "Malformed envelope");
+            return;
+        }
+
+        auto eph_pub = from_hex(env_json["eph_pub"].get<std::string>());
+        auto nonce = from_hex(env_json["nonce"].get<std::string>());
+        auto ct = from_hex(env_json["ct"].get<std::string>());
+        auto tag = from_hex(env_json["tag"].get<std::string>());
+        if (!eph_pub || eph_pub->size() != 32 ||
+            !nonce || nonce->size() != 12 ||
+            !ct || ct->size() != 32 ||
+            !tag || tag->size() != 16) {
+            send_error(res, 400, "Invalid envelope field sizes");
+            return;
+        }
+
+        // Kiem tra opk_id ma Alice dung co thuoc ve Bob khong va chua consumed
+        const std::string opk_id = env_json["opk_id"].get<std::string>();
+        // (Server co the kiem tra prekeys: opk_id + user_id=target->id + consumed=0)
+
+        // Tao ShareRecord (cho phep client gui share_id da dung trong HKDF/AAD)
+        std::string share_id;
+        if (body.contains("share_id") && !body["share_id"].is_null()) {
+            if (!body["share_id"].is_string()) {
+                send_error(res, 400, "Invalid share_id");
+                return;
+            }
+            share_id = body["share_id"].get<std::string>();
+            const bool valid_len = share_id.size() >= 3 && share_id.size() <= 64;
+            const bool valid_chars = std::all_of(share_id.begin(), share_id.end(), [](unsigned char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            });
+            if (!valid_len || !valid_chars || share_id == "received") {
+                send_error(res, 400, "Invalid share_id format");
+                return;
+            }
+            if (db_.find_share(share_id)) {
+                send_error(res, 409, "Share ID already exists");
+                return;
+            }
+        } else {
+            share_id = to_hex(random_bytes(8));   // 16 hex
+        }
+
+        ShareRecord share;
+        share.share_id = std::move(share_id);
+        share.note_id = normalized_id;
+        share.owner_id = claims->user_id;
+        share.mode = "E2EE";
+        share.target_user_id = target->id;
+        // Serialize envelope thanh 1 blob: eph_pub || opk_id(8 ascii) || nonce || ct || tag
+        {
+            std::vector<std::uint8_t> blob;
+            blob.insert(blob.end(), eph_pub->begin(), eph_pub->end());
+            blob.insert(blob.end(), opk_id.begin(), opk_id.end());
+            blob.insert(blob.end(), nonce->begin(), nonce->end());
+            blob.insert(blob.end(), ct->begin(), ct->end());
+            blob.insert(blob.end(), tag->begin(), tag->end());
+            share.wrapped_dek = std::move(blob);
+        }
+        share.eph_pub = *eph_pub;
+        share.opk_id = opk_id;
+        share.require_auth = true;
+        share.expires_at = body["expires_at"].get<std::int64_t>();
+
+        if (!db_.create_share(share)) {
+            send_error(res, 500, "Failed to create share");
+            return;
+        }
+
+        send_json(res, 201, nlohmann::json{
+            {"share_id", share.share_id},
+            {"note_id", share.note_id},
+            {"target_username", target_username},
+            {"expires_at", share.expires_at}
+        });
+    } catch (const nlohmann::json::exception&) {
+        send_error(res, 400, "Malformed JSON body");
+    } catch (const std::exception&) {
+        send_error(res, 500, "Internal server error");
+    }
+}
+
+void SecNoteServer::handle_list_received_shares(const httplib::Request& req, httplib::Response& res) {
+    auto claims = authenticate(req, res);
+    if (!claims) return;
+
+    try {
+        const auto shares = db_.list_received_shares(claims->user_id);
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& s : shares) {
+            nlohmann::json item = {
+                {"share_id", s.share_id},
+                {"note_id", s.note_id},
+                {"owner_id", s.owner_id},
+                {"mode", s.mode},
+                {"expires_at", s.expires_at},
+                {"revoked", s.revoked}
+            };
+            if (const auto owner = db_.find_user_by_id(s.owner_id)) {
+                item["sender_username"] = owner->username;
+            }
+            if (s.target_user_id) {
+                item["target_user_id"] = *s.target_user_id;
+                if (const auto target = db_.find_user_by_id(*s.target_user_id)) {
+                    item["target_username"] = target->username;
+                }
+            }
+            if (!s.wrapped_dek.empty()) item["wrapped_dek"] = to_hex(s.wrapped_dek);
+            if (!s.eph_pub.empty()) item["eph_pub"] = to_hex(s.eph_pub);
+            if (!s.opk_id.empty()) item["opk_id"] = s.opk_id;
+            arr.push_back(std::move(item));
+        }
+        send_json(res, 200, nlohmann::json{{"shares", std::move(arr)}});
+    } catch (const std::exception&) {
+        send_error(res, 500, "Internal server error");
+    }
+}
+
+void SecNoteServer::handle_get_share(const httplib::Request& req, httplib::Response& res) {
+    auto claims = authenticate(req, res);
+    if (!claims) return;
+
+    const std::string share_id = req.matches[1];
+    try {
+        const auto share = db_.find_share(share_id);
+        if (!share) {
+            send_error(res, 404, "Share not found");
+            return;
+        }
+        // Chi nguoi nhan (E2EE) hoac chu so huu duoc xem
+        const bool is_target = share->target_user_id.has_value() &&
+                               *share->target_user_id == claims->user_id;
+        const bool is_owner = share->owner_id == claims->user_id;
+        if (!is_target && !is_owner) {
+            send_error(res, 403, "Forbidden");
+            return;
+        }
+        if (share->revoked) {
+            send_error(res, 410, "Share is revoked");
+            return;
+        }
+
+        nlohmann::json item = {
+            {"share_id", share->share_id},
+            {"note_id", share->note_id},
+            {"owner_id", share->owner_id},
+            {"mode", share->mode},
+            {"expires_at", share->expires_at},
+            {"revoked", share->revoked}
+        };
+        if (const auto owner = db_.find_user_by_id(share->owner_id)) {
+            item["sender_username"] = owner->username;
+        }
+        if (share->target_user_id) {
+            item["target_user_id"] = *share->target_user_id;
+            if (const auto target = db_.find_user_by_id(*share->target_user_id)) {
+                item["target_username"] = target->username;
+            }
+        }
+        if (!share->wrapped_dek.empty()) item["wrapped_dek"] = to_hex(share->wrapped_dek);
+        if (!share->eph_pub.empty()) item["eph_pub"] = to_hex(share->eph_pub);
+        if (!share->opk_id.empty()) item["opk_id"] = share->opk_id;
+        send_json(res, 200, std::move(item));
+    } catch (const std::exception&) {
+        send_error(res, 500, "Internal server error");
+    }
+}
+
+void SecNoteServer::handle_get_share_blob(const httplib::Request& req, httplib::Response& res) {
+    auto claims = authenticate(req, res);
+    if (!claims) return;
+
+    const std::string share_id = req.matches[1];
+    try {
+        const auto share = db_.find_share(share_id);
+        if (!share) {
+            send_error(res, 404, "Share not found");
+            return;
+        }
+        const bool is_target = share->target_user_id.has_value() &&
+                               *share->target_user_id == claims->user_id;
+        const bool is_owner = share->owner_id == claims->user_id;
+        if (!is_target && !is_owner) {
+            send_error(res, 403, "Forbidden");
+            return;
+        }
+        if (share->revoked) {
+            send_error(res, 410, "Share is revoked");
+            return;
+        }
+        if (share->expires_at > 0 && share->expires_at <= JwtManager::now_unix()) {
+            send_error(res, 410, "Share has expired");
+            return;
+        }
+
+        enc::NoteId note_id{};
+        if (!BlobStorage::parse_note_id(share->note_id, note_id)) {
+            send_error(res, 500, "Invalid note_id in share");
+            return;
+        }
+
+        const std::uint64_t blob_size = blobs_.size(note_id);
+        auto stream = std::make_shared<std::ifstream>(blobs_.open(note_id));
+
+        res.set_header("X-Note-Id", share->note_id);
+        res.status = 200;
+
+        // Streaming HTTP chunk I/O voi RAM co dinh ~64 KB (khong lo wrapped_dek_owner)
+        res.set_content_provider(
+            static_cast<std::size_t>(blob_size),
+            "application/octet-stream",
+            [stream](std::size_t offset, std::size_t length, httplib::DataSink& sink) -> bool {
+                constexpr std::size_t kChunk = 64 * 1024;
+                std::vector<char> buf(std::min(length, kChunk));
+                stream->seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+                stream->read(buf.data(), static_cast<std::streamsize>(buf.size()));
+                const auto got = static_cast<std::size_t>(stream->gcount());
+                if (got == 0) return false;
+                return sink.write(buf.data(), got);
+            });
+    } catch (const BlobNotFound&) {
+        send_error(res, 404, "Encrypted blob not found");
+    } catch (const std::exception&) {
+        send_error(res, 500, "Failed to read shared note");
     }
 }
 

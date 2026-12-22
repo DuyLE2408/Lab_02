@@ -470,4 +470,254 @@ bool Database::soft_delete_note(std::string_view note_id, std::int64_t owner_id)
     }
 }
 
+// ============================================================================
+// PreKeys (TV3 — E2EE)
+// ============================================================================
+int Database::upload_opk_batch(std::int64_t user_id,
+                               const std::vector<PreKeyRecord>& opks) {
+    if (opks.empty()) return 0;
+    auto lease = acquire();
+    int inserted = 0;
+    static constexpr const char* kInsertOpkSql =
+        "INSERT OR IGNORE INTO prekeys(opk_id, user_id, x25519_opk_pub, opk_sig, consumed) "
+        "VALUES (?, ?, ?, ?, 0);";
+    for (const auto& opk : opks) {
+        sqlite3_stmt* stmt = lease.prepare_cached(kInsertOpkSql);
+        StmtResetGuard guard{stmt};
+        sqlite3_bind_text(stmt, 1, opk.opk_id.data(), static_cast<int>(opk.opk_id.size()),
+                          SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, user_id);
+        sqlite3_bind_blob(stmt, 3, opk.x25519_opk_pub.data(),
+                          static_cast<int>(opk.x25519_opk_pub.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(stmt, 4, opk.opk_sig.data(),
+                          static_cast<int>(opk.opk_sig.size()), SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE) {
+            throw std::runtime_error(std::string("upload_opk_batch failed: ") +
+                                     sqlite3_errmsg(lease.db()));
+        }
+        if (sqlite3_changes(lease.db()) > 0) ++inserted;
+    }
+    return inserted;
+}
+
+std::optional<PreKeyRecord> Database::take_unconsumed_opk(std::int64_t user_id) {
+    auto lease = acquire();
+    exec_sql(lease.db(), "BEGIN IMMEDIATE;");
+    try {
+        static constexpr const char* kSelectOpkSql =
+            "SELECT opk_id, x25519_opk_pub, opk_sig, consumed FROM prekeys "
+            "WHERE user_id = ? AND consumed = 0 ORDER BY opk_id LIMIT 1;";
+        std::optional<PreKeyRecord> out;
+        {
+            sqlite3_stmt* stmt = lease.prepare_cached(kSelectOpkSql);
+            StmtResetGuard guard{stmt};
+            sqlite3_bind_int64(stmt, 1, user_id);
+            const int rc = sqlite3_step(stmt);
+            if (rc == SQLITE_ROW) {
+                PreKeyRecord rec;
+                rec.opk_id = col_text(stmt, 0);
+                rec.user_id = user_id;
+                rec.x25519_opk_pub = col_blob(stmt, 1);
+                rec.opk_sig = col_blob(stmt, 2);
+                rec.consumed = true;
+                out = std::move(rec);
+            } else if (rc != SQLITE_DONE) {
+                throw std::runtime_error(std::string("take_unconsumed_opk failed: ") +
+                                         sqlite3_errmsg(lease.db()));
+            }
+        }
+        if (out) {
+            static constexpr const char* kConsumeOpkSql =
+                "UPDATE prekeys SET consumed = 1 WHERE opk_id = ? AND user_id = ? AND consumed = 0;";
+            sqlite3_stmt* stmt = lease.prepare_cached(kConsumeOpkSql);
+            StmtResetGuard guard{stmt};
+            sqlite3_bind_text(stmt, 1, out->opk_id.data(), static_cast<int>(out->opk_id.size()),
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 2, user_id);
+            const int rc = sqlite3_step(stmt);
+            if (rc != SQLITE_DONE) {
+                throw std::runtime_error(std::string("take_unconsumed_opk consume failed: ") +
+                                         sqlite3_errmsg(lease.db()));
+            }
+        }
+        exec_sql(lease.db(), "COMMIT;");
+        return out;
+    } catch (...) {
+        sqlite3_exec(lease.db(), "ROLLBACK;", nullptr, nullptr, nullptr);
+        throw;
+    }
+}
+
+bool Database::consume_opk(std::string_view opk_id, std::int64_t user_id) {
+    auto lease = acquire();
+    static constexpr const char* kConsumeOpkSql =
+        "UPDATE prekeys SET consumed = 1 WHERE opk_id = ? AND user_id = ? AND consumed = 0;";
+    sqlite3_stmt* stmt = lease.prepare_cached(kConsumeOpkSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_text(stmt, 1, opk_id.data(), static_cast<int>(opk_id.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, user_id);
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("consume_opk failed: ") +
+                                 sqlite3_errmsg(lease.db()));
+    }
+    return sqlite3_changes(lease.db()) > 0;
+}
+
+std::int64_t Database::count_unconsumed_opks(std::int64_t user_id) {
+    auto lease = acquire();
+    static constexpr const char* kCountOpkSql =
+        "SELECT COUNT(*) FROM prekeys WHERE user_id = ? AND consumed = 0;";
+    sqlite3_stmt* stmt = lease.prepare_cached(kCountOpkSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_int64(stmt, 1, user_id);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) return sqlite3_column_int64(stmt, 0);
+    throw std::runtime_error(std::string("count_unconsumed_opks failed: ") +
+                             sqlite3_errmsg(lease.db()));
+}
+
+// ============================================================================
+// Shares (TV3 — E2EE / TV4 — Temp URL)
+// ============================================================================
+bool Database::create_share(const ShareRecord& share) {
+    auto lease = acquire();
+    static constexpr const char* kInsertShareSql =
+        "INSERT INTO share_links(share_id, note_id, owner_id, mode, target_user_id, "
+        "  wrapped_dek, eph_pub, opk_id, require_auth, expires_at, max_views, view_count, revoked) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0);";
+    sqlite3_stmt* stmt = lease.prepare_cached(kInsertShareSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_text(stmt, 1, share.share_id.data(), static_cast<int>(share.share_id.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, share.note_id.data(), static_cast<int>(share.note_id.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, share.owner_id);
+    sqlite3_bind_text(stmt, 4, share.mode.data(), static_cast<int>(share.mode.size()),
+                      SQLITE_TRANSIENT);
+    if (share.target_user_id) {
+        sqlite3_bind_int64(stmt, 5, *share.target_user_id);
+    } else {
+        sqlite3_bind_null(stmt, 5);
+    }
+    sqlite3_bind_blob(stmt, 6, share.wrapped_dek.data(),
+                      static_cast<int>(share.wrapped_dek.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_blob(stmt, 7, share.eph_pub.data(),
+                      static_cast<int>(share.eph_pub.size()), SQLITE_TRANSIENT);
+    if (!share.opk_id.empty()) {
+        sqlite3_bind_text(stmt, 8, share.opk_id.data(), static_cast<int>(share.opk_id.size()),
+                          SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_null(stmt, 8);
+    }
+    sqlite3_bind_int(stmt, 9, share.require_auth ? 1 : 0);
+    sqlite3_bind_int64(stmt, 10, share.expires_at);
+    sqlite3_bind_int64(stmt, 11, share.max_views);
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("create_share failed: ") +
+                                 sqlite3_errmsg(lease.db()));
+    }
+    return sqlite3_changes(lease.db()) > 0;
+}
+
+std::optional<ShareRecord> Database::find_share(std::string_view share_id) {
+    auto lease = acquire();
+    static constexpr const char* kSelectShareSql =
+        "SELECT share_id, note_id, owner_id, mode, target_user_id, wrapped_dek, eph_pub, "
+        "       opk_id, require_auth, expires_at, max_views, view_count, revoked "
+        "FROM share_links WHERE share_id = ?;";
+    sqlite3_stmt* stmt = lease.prepare_cached(kSelectShareSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_text(stmt, 1, share_id.data(), static_cast<int>(share_id.size()),
+                      SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        ShareRecord s;
+        s.share_id = col_text(stmt, 0);
+        s.note_id = col_text(stmt, 1);
+        s.owner_id = sqlite3_column_int64(stmt, 2);
+        s.mode = col_text(stmt, 3);
+        if (sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
+            s.target_user_id = sqlite3_column_int64(stmt, 4);
+        }
+        s.wrapped_dek = col_blob(stmt, 5);
+        s.eph_pub = col_blob(stmt, 6);
+        if (sqlite3_column_type(stmt, 7) != SQLITE_NULL) {
+            s.opk_id = col_text(stmt, 7);
+        }
+        s.require_auth = sqlite3_column_int(stmt, 8) != 0;
+        s.expires_at = sqlite3_column_int64(stmt, 9);
+        s.max_views = sqlite3_column_int64(stmt, 10);
+        s.view_count = sqlite3_column_int64(stmt, 11);
+        s.revoked = sqlite3_column_int(stmt, 12) != 0;
+        return s;
+    }
+    if (rc == SQLITE_DONE) return std::nullopt;
+    throw std::runtime_error(std::string("find_share failed: ") +
+                             sqlite3_errmsg(lease.db()));
+}
+
+std::vector<ShareRecord> Database::list_received_shares(std::int64_t user_id) {
+    auto lease = acquire();
+    std::vector<ShareRecord> out;
+    static constexpr const char* kSelectReceivedSql =
+        "SELECT share_id, note_id, owner_id, mode, target_user_id, wrapped_dek, eph_pub, "
+        "       opk_id, require_auth, expires_at, max_views, view_count, revoked "
+        "FROM share_links WHERE mode = 'E2EE' AND target_user_id = ? AND revoked = 0 "
+        "ORDER BY expires_at DESC;";
+    sqlite3_stmt* stmt = lease.prepare_cached(kSelectReceivedSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_int64(stmt, 1, user_id);
+    while (true) {
+        const int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            ShareRecord s;
+            s.share_id = col_text(stmt, 0);
+            s.note_id = col_text(stmt, 1);
+            s.owner_id = sqlite3_column_int64(stmt, 2);
+            s.mode = col_text(stmt, 3);
+            if (sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
+                s.target_user_id = sqlite3_column_int64(stmt, 4);
+            }
+            s.wrapped_dek = col_blob(stmt, 5);
+            s.eph_pub = col_blob(stmt, 6);
+            if (sqlite3_column_type(stmt, 7) != SQLITE_NULL) {
+                s.opk_id = col_text(stmt, 7);
+            }
+            s.require_auth = sqlite3_column_int(stmt, 8) != 0;
+            s.expires_at = sqlite3_column_int64(stmt, 9);
+            s.max_views = sqlite3_column_int64(stmt, 10);
+            s.view_count = sqlite3_column_int64(stmt, 11);
+            s.revoked = sqlite3_column_int(stmt, 12) != 0;
+            out.push_back(std::move(s));
+        } else if (rc == SQLITE_DONE) {
+            break;
+        } else {
+            throw std::runtime_error(std::string("list_received_shares failed: ") +
+                                     sqlite3_errmsg(lease.db()));
+        }
+    }
+    return out;
+}
+
+bool Database::revoke_share(std::string_view share_id, std::int64_t owner_id) {
+    auto lease = acquire();
+    static constexpr const char* kRevokeShareSql =
+        "UPDATE share_links SET revoked = 1, wrapped_dek = NULL "
+        "WHERE share_id = ? AND owner_id = ? AND revoked = 0;";
+    sqlite3_stmt* stmt = lease.prepare_cached(kRevokeShareSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_text(stmt, 1, share_id.data(), static_cast<int>(share_id.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, owner_id);
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("revoke_share failed: ") +
+                                 sqlite3_errmsg(lease.db()));
+    }
+    return sqlite3_changes(lease.db()) > 0;
+}
+
 } // namespace sn

@@ -90,6 +90,20 @@ private:
     void handle_get_note(const httplib::Request& req, httplib::Response& res);
     void handle_delete_note(const httplib::Request& req, httplib::Response& res);
 
+    // E2EE handlers (TV3)
+    // POST /api/keys/opk — upload lo OPK moi (JWT bat buoc)
+    void handle_upload_opk(const httplib::Request& req, httplib::Response& res);
+    // GET /api/keys/:username/bundle — lay PreKey bundle (identity_pub, spk, 1 opk)
+    void handle_get_key_bundle(const httplib::Request& req, httplib::Response& res);
+    // POST /api/shares/e2ee — tao share E2EE (JWT bat buoc)
+    void handle_create_e2ee_share(const httplib::Request& req, httplib::Response& res);
+    // GET /api/shares/received — danh sach share nhan duoc (JWT bat buoc)
+    void handle_list_received_shares(const httplib::Request& req, httplib::Response& res);
+    // GET /api/shares/:share_id — chi tiet 1 share (de Bob lay envelope + eph_pub)
+    void handle_get_share(const httplib::Request& req, httplib::Response& res);
+    // GET /api/shares/:share_id/blob — tai file .enc cua share E2EE (JWT bat buoc)
+    void handle_get_share_blob(const httplib::Request& req, httplib::Response& res);
+
     ServerConfig cfg_;
     Database db_;
     BlobStorage blobs_;
