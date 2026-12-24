@@ -1,4 +1,3 @@
-// Benchmark A/B cho Thanh vien 2 (Auth, Ed25519 JWT & Split-Key Argon2id).
 // So sanh theo Bang Ma tran Benchmark A/B (Trang 8):
 //   1. Xac thuc 10.000 JWT: RS256 (RSA-2048) vs Stateless Ed25519 JWT + In-Memory TTL Revocation
 //   2. Dang nhap dong thoi 20 user: Server-only Argon2id 64 MiB vs Split-Key (Server 16 MiB + Pepper)

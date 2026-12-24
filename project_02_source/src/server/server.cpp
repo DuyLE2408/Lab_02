@@ -18,6 +18,7 @@
 #include "common/hmac.hpp"
 #include "common/random.hpp"
 #include "common/e2ee_core.hpp"
+#include "common/url_share.hpp"
 
 namespace sn {
 
@@ -71,12 +72,22 @@ SecNoteServer::SecNoteServer(ServerConfig cfg)
       jwt_(cfg_.jwt_seed && !cfg_.jwt_seed->empty()
                ? JwtManager::from_private_seed(cfg_.jwt_seed->span(), cfg_.access_ttl_sec, cfg_.refresh_ttl_sec)
                : JwtManager::generate(cfg_.access_ttl_sec, cfg_.refresh_ttl_sec)),
+      url_hmac_key_([&]() {
+          if (cfg_.pepper.size() != kServerPepperLen) {
+              throw std::invalid_argument("SecNoteServer: pepper must be exactly 32 bytes");
+          }
+          if (cfg_.url_hmac_key && !cfg_.url_hmac_key->empty()) {
+              if (cfg_.url_hmac_key->size() != kUrlHmacKeyLen) {
+                  throw std::invalid_argument("SecNoteServer: url_hmac_key must be exactly 32 bytes");
+              }
+              return SecureBytes(cfg_.url_hmac_key->span());
+          }
+          return derive_url_hmac_key(cfg_.pepper.span());
+      }()),
+      reaper_(db_, blobs_),
       login_limiter_(cfg_.login_rate_capacity, cfg_.login_rate_refill_per_sec),
       general_auth_limiter_(std::max(20.0, cfg_.login_rate_capacity * 4.0),
                             std::max(1.0, cfg_.login_rate_refill_per_sec * 4.0)) {
-    if (cfg_.pepper.size() != kServerPepperLen) {
-        throw std::invalid_argument("SecNoteServer: pepper must be exactly 32 bytes");
-    }
     if (cfg_.cert_path.empty() || cfg_.key_path.empty()) {
         throw std::invalid_argument("SecNoteServer: TLS certificate and private key paths are required");
     }
@@ -105,6 +116,10 @@ SecNoteServer::SecNoteServer(ServerConfig cfg)
     server_->set_payload_max_length(static_cast<std::size_t>(cfg_.max_note_bytes + 1024 * 1024));
 
     register_routes();
+
+    if (cfg_.enable_reaper) {
+        reaper_.start();
+    }
 }
 
 SecNoteServer::~SecNoteServer() {
@@ -128,6 +143,7 @@ bool SecNoteServer::listen_after_bind() {
 }
 
 void SecNoteServer::stop() {
+    reaper_.stop();
     if (server_ && server_->is_running()) {
         server_->stop();
     }
@@ -213,6 +229,27 @@ void SecNoteServer::register_routes() {
             wrapped_dek->size() > kMaxWrappedDekLen) {
             send_error(res, 400, "Invalid X-Wrapped-Dek");
             return;
+        }
+
+        // Tuy chon TV4: X-Note-Expires-At (unix seconds > now) cho lenh `secnote upload --ttl`
+        std::int64_t note_expires_at = 0;
+        if (req.has_header("X-Note-Expires-At")) {
+            const std::string exp_val = req.get_header_value("X-Note-Expires-At");
+            try {
+                std::size_t pos = 0;
+                note_expires_at = std::stoll(exp_val, &pos, 10);
+                if (pos != exp_val.size() || note_expires_at < 0) {
+                    send_error(res, 400, "Invalid X-Note-Expires-At");
+                    return;
+                }
+            } catch (...) {
+                send_error(res, 400, "Invalid X-Note-Expires-At");
+                return;
+            }
+            if (note_expires_at > 0 && note_expires_at <= JwtManager::now_unix()) {
+                send_error(res, 400, "X-Note-Expires-At must be in the future");
+                return;
+            }
         }
 
         // Nhan body theo tung chunk: < 4 MB giu RAM, >= 4 MB tu dong spill sang tep tam (RAM co dinh)
@@ -307,6 +344,7 @@ void SecNoteServer::register_routes() {
         rec.size_bytes = stored_bytes;
         rec.wrapped_dek_owner = *wrapped_dek;
         rec.created_at = JwtManager::now_unix();
+        rec.expires_at = note_expires_at;
 
         try {
             if (!db_.create_note(rec)) {
@@ -320,10 +358,15 @@ void SecNoteServer::register_routes() {
             return;
         }
 
+        if (rec.expires_at > 0) {
+            reaper_.schedule_note(rec.expires_at, rec.note_id);
+        }
+
         send_json(res, 201, nlohmann::json{
             {"note_id", rec.note_id},
             {"size_bytes", rec.size_bytes},
-            {"created_at", rec.created_at}
+            {"created_at", rec.created_at},
+            {"expires_at", rec.expires_at}
         });
     });
 
@@ -351,13 +394,37 @@ void SecNoteServer::register_routes() {
                  [this](const httplib::Request& req, httplib::Response& res) {
         handle_get_key_bundle(req, res);
     });
+    // Lay Identity Public Key cua mot user (khong dot OPK — phuc vu `secnote verify-key`)
+    server_->Get(R"(/api/keys/([A-Za-z0-9._-]{3,64})/identity)",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+        handle_get_user_identity(req, res);
+    });
     // Tao share E2EE (Alice -> Bob)
     server_->Post("/api/shares/e2ee", [this](const httplib::Request& req, httplib::Response& res) {
         handle_create_e2ee_share(req, res);
     });
+    // ============ TV4: Temp URL & Access Control routes ============
+    // Tao link chia se tam thoi (Zero-Knowledge Fragment #key)
+    server_->Post("/api/shares/url", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_create_url_share(req, res);
+    });
+    // Liet ke tat ca share cua user dang dang nhap (PHAI dang ky truoc /api/shares/:share_id)
+    server_->Get("/api/shares/mine", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_list_my_shares(req, res);
+    });
     // Danh sach share ma Bob nhan duoc
     server_->Get("/api/shares/received", [this](const httplib::Request& req, httplib::Response& res) {
         handle_list_received_shares(req, res);
+    });
+    // Huy chia se tuc thi (URL & E2EE) + Crypto-Shredding
+    server_->Delete(R"(/api/shares/([A-Za-z0-9._-]{3,64}))",
+                    [this](const httplib::Request& req, httplib::Response& res) {
+        handle_revoke_share(req, res);
+    });
+    // Truy cap link chia se tam thoi: Stateless HMAC Pre-Filter O(1) + Atomic UPDATE RETURNING
+    server_->Get(R"(/s/([A-Za-z0-9._-]{1,256}))",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+        handle_access_temp_url(req, res);
     });
     // Chi tiet 1 share (de Bob lay envelope + eph_pub)
     server_->Get(R"(/api/shares/([A-Za-z0-9._-]{3,64}))",
@@ -656,7 +723,8 @@ void SecNoteServer::handle_list_notes(const httplib::Request& req, httplib::Resp
                 {"note_id", n.note_id},
                 {"size_bytes", n.size_bytes},
                 {"wrapped_dek_owner", to_hex(n.wrapped_dek_owner)},
-                {"created_at", n.created_at}
+                {"created_at", n.created_at},
+                {"expires_at", n.expires_at}
             });
         }
         send_json(res, 200, nlohmann::json{{"notes", std::move(arr)}});
@@ -931,7 +999,8 @@ void SecNoteServer::handle_create_e2ee_share(const httplib::Request& req, httpli
                 return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
             });
-            if (!valid_len || !valid_chars || share_id == "received") {
+            if (!valid_len || !valid_chars || share_id == "received" ||
+                share_id == "mine" || share_id == "url" || share_id == "e2ee") {
                 send_error(res, 400, "Invalid share_id format");
                 return;
             }
@@ -967,6 +1036,9 @@ void SecNoteServer::handle_create_e2ee_share(const httplib::Request& req, httpli
         if (!db_.create_share(share)) {
             send_error(res, 500, "Failed to create share");
             return;
+        }
+        if (share.expires_at > 0) {
+            reaper_.schedule_share(share.expires_at, share.share_id);
         }
 
         send_json(res, 201, nlohmann::json{
@@ -1124,6 +1196,345 @@ void SecNoteServer::handle_get_share_blob(const httplib::Request& req, httplib::
         send_error(res, 404, "Encrypted blob not found");
     } catch (const std::exception&) {
         send_error(res, 500, "Failed to read shared note");
+    }
+}
+
+void SecNoteServer::handle_get_user_identity(const httplib::Request& req, httplib::Response& res) {
+    const std::string username = req.matches[1];
+    try {
+        const auto user = db_.find_user_by_username(username);
+        if (!user) {
+            send_error(res, 404, "User not found");
+            return;
+        }
+        if (user->ed25519_pub.empty()) {
+            send_error(res, 404, "User has no E2EE identity key registered");
+            return;
+        }
+        send_json(res, 200, nlohmann::json{
+            {"username", user->username},
+            {"identity_pub", to_hex(user->ed25519_pub)}
+        });
+    } catch (const std::exception&) {
+        send_error(res, 500, "Internal server error");
+    }
+}
+
+// ============================================================================
+// TV4: Temporary URL Engine, Atomic Access Control & Share Management
+// ============================================================================
+
+void SecNoteServer::handle_create_url_share(const httplib::Request& req, httplib::Response& res) {
+    auto claims = authenticate(req, res);
+    if (!claims) return;
+
+    try {
+        const auto body = nlohmann::json::parse(req.body);
+        if (!body.is_object() ||
+            !body.contains("note_id") || !body["note_id"].is_string() ||
+            !body.contains("wrapped_dek") || !body["wrapped_dek"].is_string() ||
+            !body.contains("expires_at") || !body["expires_at"].is_number_integer()) {
+            send_error(res, 400, "Missing required fields: note_id, wrapped_dek, expires_at");
+            return;
+        }
+
+        const std::string note_id_hex = body["note_id"].get<std::string>();
+        enc::NoteId note_id{};
+        if (!BlobStorage::parse_note_id(note_id_hex, note_id)) {
+            send_error(res, 400, "Invalid note_id (expected 32 hex chars)");
+            return;
+        }
+        const std::string normalized_id = BlobStorage::note_id_to_hex(note_id);
+
+        const auto note = db_.find_note(normalized_id);
+        if (!note) {
+            send_error(res, 404, "Note not found");
+            return;
+        }
+        if (note->owner_id != claims->user_id) {
+            send_error(res, 403, "Forbidden");
+            return;
+        }
+
+        const auto wrapped_dek = from_hex(body["wrapped_dek"].get<std::string>());
+        if (!wrapped_dek || wrapped_dek->size() < kMinWrappedDekLen ||
+            wrapped_dek->size() > kMaxWrappedDekLen) {
+            send_error(res, 400, "Invalid wrapped_dek (expected AES-256-GCM wrapped 32B DEK)");
+            return;
+        }
+
+        const std::int64_t now = JwtManager::now_unix();
+        const std::int64_t expires_at = body["expires_at"].get<std::int64_t>();
+        if (expires_at <= now) {
+            send_error(res, 400, "expires_at must be in the future");
+            return;
+        }
+        if (note->expires_at > 0 && expires_at > note->expires_at) {
+            send_error(res, 400, "Share expires_at cannot exceed note expiration");
+            return;
+        }
+
+        std::int64_t max_views = 0;
+        if (body.contains("max_views") && !body["max_views"].is_null()) {
+            if (!body["max_views"].is_number_integer()) {
+                send_error(res, 400, "max_views must be a non-negative integer");
+                return;
+            }
+            max_views = body["max_views"].get<std::int64_t>();
+            if (max_views < 0) {
+                send_error(res, 400, "max_views must be >= 0");
+                return;
+            }
+        }
+
+        bool require_auth = false;
+        if (body.contains("require_auth") && !body["require_auth"].is_null()) {
+            if (!body["require_auth"].is_boolean()) {
+                send_error(res, 400, "require_auth must be a boolean");
+                return;
+            }
+            require_auth = body["require_auth"].get<bool>();
+        }
+
+        std::string share_id;
+        if (body.contains("share_id") && !body["share_id"].is_null()) {
+            if (!body["share_id"].is_string()) {
+                send_error(res, 400, "Invalid share_id");
+                return;
+            }
+            share_id = body["share_id"].get<std::string>();
+            if (!is_valid_url_share_id(share_id)) {
+                send_error(res, 400, "Invalid share_id format (3-64 chars [A-Za-z0-9_-])");
+                return;
+            }
+            if (db_.find_share(share_id)) {
+                send_error(res, 409, "Share ID already exists");
+                return;
+            }
+        } else {
+            share_id = to_hex(random_bytes(16));  // 128-bit CSPRNG share_id
+        }
+
+        ShareRecord share;
+        share.share_id = share_id;
+        share.note_id = normalized_id;
+        share.owner_id = claims->user_id;
+        share.mode = "URL";
+        share.wrapped_dek = *wrapped_dek;
+        share.require_auth = require_auth;
+        share.expires_at = expires_at;
+        share.max_views = max_views;
+
+        if (!db_.create_share(share)) {
+            send_error(res, 409, "Share ID already exists");
+            return;
+        }
+
+        // Dang ky vao Background Min-Heap Reaper (Trick 4.3)
+        reaper_.schedule_share(share.expires_at, share.share_id);
+
+        // Ky token URL bang HMAC-SHA256 (Trick 4.1) — url_key KHONG bao gio gui len server
+        const std::uint32_t flags = require_auth ? kUrlFlagRequireAuth : kUrlFlagNone;
+        const std::string token = sign_url_token(
+            url_hmac_key_.span(), share.share_id, share.expires_at, flags);
+
+        send_json(res, 201, nlohmann::json{
+            {"share_id", share.share_id},
+            {"note_id", share.note_id},
+            {"token", token},
+            {"url_path", "/s/" + token},
+            {"expires_at", share.expires_at},
+            {"max_views", share.max_views},
+            {"require_auth", share.require_auth}
+        });
+    } catch (const nlohmann::json::exception&) {
+        send_error(res, 400, "Malformed JSON body");
+    } catch (const std::exception&) {
+        send_error(res, 500, "Internal server error");
+    }
+}
+
+void SecNoteServer::handle_access_temp_url(const httplib::Request& req, httplib::Response& res) {
+    const std::string token_str = req.matches[1];
+    const std::int64_t now = JwtManager::now_unix();
+
+    // [Trick 4.1] Stateless HMAC-SHA256 Pre-Filter O(1) tren RAM — 0 truy van SQLite
+    const auto vres = verify_url_token(url_hmac_key_.span(), token_str, now);
+    if (vres.status == UrlTokenStatus::Malformed || vres.status == UrlTokenStatus::InvalidMac) {
+        url_prefilter_rejected_.fetch_add(1, std::memory_order_relaxed);
+        send_error(res, 403, "Invalid or tampered share link");
+        return;
+    }
+    if (vres.status == UrlTokenStatus::Expired) {
+        url_prefilter_rejected_.fetch_add(1, std::memory_order_relaxed);
+        send_error(res, 410, "Share link has expired");
+        return;
+    }
+
+    // Neu flag require_auth duoc ky trong token -> xac thuc Ed25519 JWT tren RAM (0 DB read)
+    // truoc khi cham DB de KHONG tang view_count cho request chua dang nhap.
+    bool is_authenticated = false;
+    if (vres.token.require_auth()) {
+        auto claims = authenticate(req, res);
+        if (!claims) return;  // da tra 401 Unauthorized
+        is_authenticated = true;
+    } else if (req.has_header("Authorization")) {
+        // Neu client tu nguyen gui JWT thi kiem tra (nhung khong bat buoc cho link cong khai)
+        const std::string auth = req.get_header_value("Authorization");
+        static constexpr std::string_view kPrefix = "Bearer ";
+        if (auth.size() > kPrefix.size() &&
+            std::string_view(auth).substr(0, kPrefix.size()) == kPrefix) {
+            if (jwt_.verify(std::string_view(auth).substr(kPrefix.size()), TokenType::Access)) {
+                is_authenticated = true;
+            }
+        }
+    }
+
+    try {
+        // [Trick 4.2] Atomic Single-Query Access Enforcement (triet tieu Race Condition TOCTOU)
+        url_db_hits_.fetch_add(1, std::memory_order_relaxed);
+        const auto consumed = db_.consume_url_share_atomic(
+            vres.token.share_id, now, is_authenticated);
+        if (!consumed) {
+            const auto existing = db_.find_share(vres.token.share_id);
+            if (!existing) {
+                send_error(res, 404, "Share link not found");
+                return;
+            }
+            if (existing->require_auth && !is_authenticated) {
+                send_error(res, 401, "Authentication required to access this link");
+                return;
+            }
+            if (existing->revoked) {
+                send_error(res, 410, "Share link has been revoked");
+                return;
+            }
+            if (existing->expires_at > 0 && existing->expires_at <= now) {
+                send_error(res, 410, "Share link has expired");
+                return;
+            }
+            if (existing->max_views > 0 && existing->view_count >= existing->max_views) {
+                send_error(res, 410, "Share link view limit reached");
+                return;
+            }
+            send_error(res, 410, "Share link is no longer available");
+            return;
+        }
+
+        // Burn-after-reading: neu vua dat max_views -> crypto-shred wrapped_dek ngay trong DB
+        if (consumed->max_views > 0 && consumed->view_count >= consumed->max_views) {
+            (void)db_.shred_share_key(consumed->share_id);
+        }
+
+        // Kiem tra note goc van ton tai va chua bi xoa/het han
+        const auto note = db_.find_note(consumed->note_id);
+        if (!note) {
+            send_error(res, 410, "Shared note is no longer available");
+            return;
+        }
+
+        enc::NoteId note_id{};
+        if (!BlobStorage::parse_note_id(consumed->note_id, note_id)) {
+            send_error(res, 500, "Invalid note_id in share");
+            return;
+        }
+
+        const std::uint64_t blob_size = blobs_.size(note_id);
+        auto stream = std::make_shared<std::ifstream>(blobs_.open(note_id));
+
+        res.set_header("X-Note-Id", consumed->note_id);
+        res.set_header("X-Share-Id", consumed->share_id);
+        res.set_header("X-Wrapped-Dek", to_hex(consumed->wrapped_dek));
+        res.set_header("X-Expires-At", std::to_string(consumed->expires_at));
+        res.set_header("X-View-Count", std::to_string(consumed->view_count));
+        res.set_header("X-Max-Views", std::to_string(consumed->max_views));
+        res.set_header("Cache-Control", "no-store");
+        res.status = 200;
+
+        // Streaming HTTP chunk I/O voi RAM co dinh ~64 KB
+        res.set_content_provider(
+            static_cast<std::size_t>(blob_size),
+            "application/octet-stream",
+            [stream](std::size_t offset, std::size_t length, httplib::DataSink& sink) -> bool {
+                constexpr std::size_t kChunk = 64 * 1024;
+                std::vector<char> buf(std::min(length, kChunk));
+                stream->seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+                stream->read(buf.data(), static_cast<std::streamsize>(buf.size()));
+                const auto got = static_cast<std::size_t>(stream->gcount());
+                if (got == 0) return false;
+                return sink.write(buf.data(), got);
+            });
+    } catch (const BlobNotFound&) {
+        send_error(res, 410, "Encrypted blob no longer available");
+    } catch (const std::exception&) {
+        send_error(res, 500, "Failed to access share link");
+    }
+}
+
+void SecNoteServer::handle_revoke_share(const httplib::Request& req, httplib::Response& res) {
+    auto claims = authenticate(req, res);
+    if (!claims) return;
+
+    const std::string share_id = req.matches[1];
+    try {
+        const auto share = db_.find_share(share_id);
+        if (!share) {
+            send_error(res, 404, "Share not found");
+            return;
+        }
+        if (share->owner_id != claims->user_id) {
+            send_error(res, 403, "Forbidden");
+            return;
+        }
+        const bool newly_revoked = db_.revoke_share(share_id, claims->user_id);
+        (void)reaper_.try_cleanup_orphan_blob(share->note_id, JwtManager::now_unix());
+
+        send_json(res, 200, nlohmann::json{
+            {"status", "revoked"},
+            {"share_id", share_id},
+            {"already_revoked", !newly_revoked}
+        });
+    } catch (const std::exception&) {
+        send_error(res, 500, "Failed to revoke share");
+    }
+}
+
+void SecNoteServer::handle_list_my_shares(const httplib::Request& req, httplib::Response& res) {
+    auto claims = authenticate(req, res);
+    if (!claims) return;
+
+    try {
+        const std::int64_t now = JwtManager::now_unix();
+        const auto shares = db_.list_shares_by_owner(claims->user_id);
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& s : shares) {
+            const bool expired = (s.expires_at > 0 && s.expires_at <= now);
+            const bool exhausted = (s.max_views > 0 && s.view_count >= s.max_views);
+            const bool active = !s.revoked && !expired && !exhausted && !s.wrapped_dek.empty();
+
+            nlohmann::json item = {
+                {"share_id", s.share_id},
+                {"note_id", s.note_id},
+                {"mode", s.mode},
+                {"require_auth", s.require_auth},
+                {"expires_at", s.expires_at},
+                {"max_views", s.max_views},
+                {"view_count", s.view_count},
+                {"revoked", s.revoked},
+                {"expired", expired},
+                {"active", active}
+            };
+            if (s.target_user_id) {
+                item["target_user_id"] = *s.target_user_id;
+                if (const auto target = db_.find_user_by_id(*s.target_user_id)) {
+                    item["target_username"] = target->username;
+                }
+            }
+            arr.push_back(std::move(item));
+        }
+        send_json(res, 200, nlohmann::json{{"shares", std::move(arr)}});
+    } catch (const std::exception&) {
+        send_error(res, 500, "Failed to list shares");
     }
 }
 

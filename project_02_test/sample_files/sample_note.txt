@@ -1,0 +1,48 @@
+SecNote Lab 02 — Sample Plaintext Note (UTF-8)
+================================================
+He thong chia se ghi chu bao mat Zero-Knowledge Client-Server (C++20 + OpenSSL).
+
+1. Client-side Encryption (TV1):
+   - Streaming Chunked AES-256-GCM (64 KB chunks), Counter Nonce = base_nonce(8B) || idx(3B) || is_final(1B).
+   - Envelope Encryption: moi note co 1 DEK 256-bit rieng, boc bang VaultKEK.
+   - Adaptive Compression Gate (Zstd level 3): tu dong nen file text/log, bo qua file da nen (.docx, .zip, .png).
+   - RAII SecureBytes: VirtualLock + OPENSSL_cleanse chong Dead Store Elimination.
+
+2. User Authentication & Session Security (TV2):
+   - HTTPS TLS 1.3 bat buoc (SSL_CTX_set_min_proto_version = TLS1_3_VERSION).
+   - Zero-Knowledge Split-Key Argon2id: Client (64 MiB, t=3) -> HKDF -> AuthKey + VaultKEK;
+     Server (16 MiB, t=2) + server_salt + Server Pepper (NOTE_SERVER_PEPPER ngoai DB).
+   - Stateless Ed25519 JWT (RFC 8037) + In-Memory TTL Revocation Cache + Refresh Rotation.
+   - Anti-User-Enumeration (deterministic dummy salt + dummy Argon2id) + Token-Bucket Rate Limiter.
+   - SQLite3 WAL mode + Prepared Statement Pool + Composite Indexes.
+
+3. End-to-End Encryption (TV3):
+   - Mini-X3DH tren Curve25519: Identity Key (Ed25519) + Signed PreKey (X25519) + lo 20 One-Time PreKeys.
+   - Async Forward Secrecy (PFS): dot OPK_Priv va Eph_Priv ngay sau khi dung.
+   - TOFU Key Pinning (known_hosts.json) + Safety Number chong Server MITM.
+
+4. Time-Sensitive Access Control, Reaper & CLI (TV4):
+   - Zero-Knowledge Fragment URL: https://host:8443/s/<share_id>.<exp>.<flags>.<hmac_sig>#<url_key_b64url>
+   - Stateless HMAC-SHA256 Pre-Filter O(1) tren RAM: tu choi link het han (410) va gia mao (403) voi 0 DB query.
+   - Atomic Single-Query Access Enforcement (UPDATE ... WHERE ... RETURNING): 100% chinh xac duoi 50+ concurrent threads.
+   - Background Min-Heap Reaper (std::priority_queue + cv.wait_until) & Crypto-Shredding.
+
+--- Repeated benchmark log lines for Adaptive Zstd compression ratio verification ---
+[2026-12-24 10:00:01] INFO  secnote-client: Encrypted chunk 0000 with AES-256-GCM AEAD + AAD binding.
+[2026-12-24 10:00:02] INFO  secnote-client: Adaptive Zstd gate enabled compression (ratio < 0.90).
+[2026-12-24 10:00:03] INFO  secnote-server: Verified Ed25519 JWT statelessly in RAM (0 SQLite reads).
+[2026-12-24 10:00:04] INFO  secnote-server: Issued signed temporary URL token with HMAC-SHA256.
+[2026-12-24 10:00:05] INFO  secnote-server: Atomic UPDATE RETURNING enforced max_views without TOCTOU.
+[2026-12-24 10:00:06] INFO  secnote-reaper: Background Min-Heap sleeping until next expires_at (0% idle CPU).
+[2026-12-24 10:00:07] INFO  secnote-client: Encrypted chunk 0001 with AES-256-GCM AEAD + AAD binding.
+[2026-12-24 10:00:08] INFO  secnote-client: Adaptive Zstd gate enabled compression (ratio < 0.90).
+[2026-12-24 10:00:09] INFO  secnote-server: Verified Ed25519 JWT statelessly in RAM (0 SQLite reads).
+[2026-12-24 10:00:10] INFO  secnote-server: Issued signed temporary URL token with HMAC-SHA256.
+[2026-12-24 10:00:11] INFO  secnote-server: Atomic UPDATE RETURNING enforced max_views without TOCTOU.
+[2026-12-24 10:00:12] INFO  secnote-reaper: Background Min-Heap sleeping until next expires_at (0% idle CPU).
+[2026-12-24 10:00:13] INFO  secnote-client: Encrypted chunk 0002 with AES-256-GCM AEAD + AAD binding.
+[2026-12-24 10:00:14] INFO  secnote-client: Adaptive Zstd gate enabled compression (ratio < 0.90).
+[2026-12-24 10:00:15] INFO  secnote-server: Verified Ed25519 JWT statelessly in RAM (0 SQLite reads).
+[2026-12-24 10:00:16] INFO  secnote-server: Issued signed temporary URL token with HMAC-SHA256.
+[2026-12-24 10:00:17] INFO  secnote-server: Atomic UPDATE RETURNING enforced max_views without TOCTOU.
+[2026-12-24 10:00:18] INFO  secnote-reaper: Background Min-Heap sleeping until next expires_at (0% idle CPU).

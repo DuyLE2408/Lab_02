@@ -16,15 +16,18 @@ struct MctxDel { void operator()(EVP_MAC_CTX* p) const { EVP_MAC_CTX_free(p); } 
 std::array<std::uint8_t, kHmacSha256Len> hmac_sha256(
     std::span<const std::uint8_t> key,
     std::span<const std::uint8_t> data) {
-    std::unique_ptr<EVP_MAC, MacDel> mac(EVP_MAC_fetch(nullptr, "HMAC", nullptr));
+    // Cache EVP_MAC va EVP_MAC_CTX theo tung luong (OpenSSL 3/4 best practice):
+    // tranh lap lai provider lookup EVP_MAC_fetch() tren moi request O(1).
+    thread_local std::unique_ptr<EVP_MAC, MacDel> mac(EVP_MAC_fetch(nullptr, "HMAC", nullptr));
     if (!mac) throw std::runtime_error("HMAC not available in OpenSSL");
-    std::unique_ptr<EVP_MAC_CTX, MctxDel> ctx(EVP_MAC_CTX_new(mac.get()));
+    thread_local std::unique_ptr<EVP_MAC_CTX, MctxDel> ctx(EVP_MAC_CTX_new(mac.get()));
     if (!ctx) throw std::runtime_error("EVP_MAC_CTX_new failed");
 
-    char digest[] = "SHA256";
-    OSSL_PARAM params[2];
-    params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0);
-    params[1] = OSSL_PARAM_construct_end();
+    static char digest[] = "SHA256";
+    static const OSSL_PARAM params[2] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0),
+        OSSL_PARAM_construct_end()
+    };
 
     static const std::uint8_t kZero = 0;
     const std::uint8_t* key_ptr = key.empty() ? &kZero : key.data();

@@ -1,11 +1,14 @@
-// Entry point cho SecNote Client CLI (TV3: E2EE).
-// Chuc nang: register, login, share-user, open, vault.
+// Entry point cho SecNote Unified Client CLI (TV3 E2EE + TV4 Access Control & CLI).
+// Chuc nang day du theo Ke hoach Lab 02:
+//   register, login, logout, upload, list, download, delete,
+//   share-url, share-user, open (<temp_url> hoac E2EE), shares-list, revoke, verify-key, vault.
 #ifndef CPPHTTPLIB_OPENSSL_SUPPORT
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #endif
 #include "httplib.h"
 
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -38,12 +41,14 @@
 
 #include "common/aes_gcm.hpp"
 #include "common/argon2id.hpp"
+#include "common/base64url.hpp"
 #include "common/e2ee_core.hpp"
 #include "common/enc_format.hpp"
 #include "common/file_crypto.hpp"
 #include "common/hex.hpp"
 #include "common/random.hpp"
 #include "common/secure_bytes.hpp"
+#include "common/url_share.hpp"
 #include "common/vault.hpp"
 #include "common/zstd_stream.hpp"
 
@@ -57,7 +62,7 @@ constexpr std::uint64_t kDefaultShareTtlSec = 24ULL * 3600ULL;         // 24 gio
 constexpr std::uint64_t kMaxDecompressedBytes = 4ULL << 30;            // 4 GiB
 
 struct ClientConfig {
-    std::string host = "127.0.0.1";
+    std::string host = "localhost";
     int port = 8443;
     fs::path ca_cert_path = "certs/ca.crt";
     bool insecure = false;
@@ -471,7 +476,8 @@ bool upload_note_streaming(const ClientConfig& cfg,
                            const std::string& token,
                            const LocalVault& vault,
                            const VaultEntry& entry,
-                           bool allow_already_exists) {
+                           bool allow_already_exists,
+                           std::int64_t expires_at = 0) {
     const fs::path blob_path = vault.blob_path(entry.note_id);
     std::error_code ec;
     const auto file_size = fs::file_size(blob_path, ec);
@@ -489,6 +495,9 @@ bool upload_note_streaming(const ClientConfig& cfg,
         {"X-Note-Id", to_hex(entry.note_id)},
         {"X-Wrapped-Dek", to_hex(entry.wrapped_dek)}
     };
+    if (expires_at > 0) {
+        headers.emplace("X-Note-Expires-At", std::to_string(expires_at));
+    }
 
     auto r = cli->Post(
         "/api/notes",
@@ -592,6 +601,222 @@ void upload_opk_batch_to_server(const ClientConfig& cfg,
     }
 }
 
+// Download .enc blob cua chu so huu tu GET /api/notes/:id (streaming, tra ve X-Wrapped-Dek)
+std::vector<std::uint8_t> download_own_note_streaming(const ClientConfig& cfg,
+                                                      const std::string& token,
+                                                      const std::string& note_id_hex,
+                                                      const fs::path& dest_path) {
+    if (dest_path.has_parent_path()) fs::create_directories(dest_path.parent_path());
+
+    std::ofstream out(dest_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        throw std::runtime_error("Cannot create temporary blob file: " + dest_path.string());
+    }
+    std::string err_body;
+    std::string wrapped_dek_hex;
+    int status_code = 0;
+
+    auto cli = make_https_client(cfg);
+    httplib::Headers headers = {{"Authorization", "Bearer " + token}};
+    auto r = cli->Get(
+        "/api/notes/" + note_id_hex,
+        headers,
+        [&](const httplib::Response& resp) -> bool {
+            status_code = resp.status;
+            if (resp.has_header("X-Wrapped-Dek")) {
+                wrapped_dek_hex = resp.get_header_value("X-Wrapped-Dek");
+            }
+            return true;
+        },
+        [&](const char* data, std::size_t data_length) -> bool {
+            if (status_code == 200) {
+                out.write(data, static_cast<std::streamsize>(data_length));
+                return static_cast<bool>(out);
+            }
+            if (err_body.size() < 4096) err_body.append(data, data_length);
+            return true;
+        });
+
+    out.close();
+    if (!r || status_code != 200) {
+        std::error_code ec;
+        fs::remove(dest_path, ec);
+        if (!r) {
+            throw std::runtime_error("Failed to download note: " + extract_error_message(r));
+        }
+        try {
+            auto j = json::parse(err_body);
+            if (j.is_object() && j.contains("error") && j["error"].is_string()) {
+                throw std::runtime_error("Download note HTTP " + std::to_string(status_code) +
+                                         ": " + j["error"].get<std::string>());
+            }
+        } catch (const json::exception&) {
+        }
+        throw std::runtime_error("Download note HTTP " + std::to_string(status_code) +
+                                 (err_body.empty() ? "" : ": " + err_body));
+    }
+    auto dek_wrapped = from_hex(wrapped_dek_hex);
+    if (!dek_wrapped || dek_wrapped->empty()) {
+        std::error_code ec;
+        fs::remove(dest_path, ec);
+        throw std::runtime_error("Server response missing valid X-Wrapped-Dek header");
+    }
+    return *dek_wrapped;
+}
+
+struct TempUrlDownloadInfo {
+    std::string note_id_hex;
+    std::string share_id;
+    std::vector<std::uint8_t> wrapped_dek;
+    std::int64_t expires_at = 0;
+    std::int64_t view_count = 0;
+    std::int64_t max_views = 0;
+};
+
+// Download .enc blob qua Temporary URL GET /s/<token> (KHONG BAO GIO gui #url_key len server)
+TempUrlDownloadInfo download_temp_url_streaming(const ClientConfig& url_cfg,
+                                                const std::string& token_path_segment,
+                                                const std::string& jwt_token,
+                                                const fs::path& dest_path) {
+    if (dest_path.has_parent_path()) fs::create_directories(dest_path.parent_path());
+
+    std::ofstream out(dest_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        throw std::runtime_error("Cannot create temporary blob file: " + dest_path.string());
+    }
+
+    TempUrlDownloadInfo info;
+    std::string err_body;
+    std::string wrapped_hex;
+    int status_code = 0;
+
+    auto cli = make_https_client(url_cfg);
+    httplib::Headers headers;
+    if (!jwt_token.empty()) {
+        headers.emplace("Authorization", "Bearer " + jwt_token);
+    }
+
+    auto r = cli->Get(
+        "/s/" + token_path_segment,
+        headers,
+        [&](const httplib::Response& resp) -> bool {
+            status_code = resp.status;
+            if (resp.has_header("X-Note-Id")) info.note_id_hex = resp.get_header_value("X-Note-Id");
+            if (resp.has_header("X-Share-Id")) info.share_id = resp.get_header_value("X-Share-Id");
+            if (resp.has_header("X-Wrapped-Dek")) wrapped_hex = resp.get_header_value("X-Wrapped-Dek");
+            try {
+                if (resp.has_header("X-Expires-At"))
+                    info.expires_at = std::stoll(resp.get_header_value("X-Expires-At"));
+                if (resp.has_header("X-View-Count"))
+                    info.view_count = std::stoll(resp.get_header_value("X-View-Count"));
+                if (resp.has_header("X-Max-Views"))
+                    info.max_views = std::stoll(resp.get_header_value("X-Max-Views"));
+            } catch (...) {
+            }
+            return true;
+        },
+        [&](const char* data, std::size_t data_length) -> bool {
+            if (status_code == 200) {
+                out.write(data, static_cast<std::streamsize>(data_length));
+                return static_cast<bool>(out);
+            }
+            if (err_body.size() < 4096) err_body.append(data, data_length);
+            return true;
+        });
+
+    out.close();
+    if (!r || status_code != 200) {
+        std::error_code ec;
+        fs::remove(dest_path, ec);
+        if (!r) {
+            throw std::runtime_error("Failed to open temporary URL: " + extract_error_message(r));
+        }
+        try {
+            auto j = json::parse(err_body);
+            if (j.is_object() && j.contains("error") && j["error"].is_string()) {
+                throw std::runtime_error("HTTP " + std::to_string(status_code) +
+                                         ": " + j["error"].get<std::string>());
+            }
+        } catch (const json::exception&) {
+        }
+        throw std::runtime_error("HTTP " + std::to_string(status_code) +
+                                 (err_body.empty() ? "" : ": " + err_body));
+    }
+
+    auto wrapped = from_hex(wrapped_hex);
+    if (!wrapped || wrapped->empty() || info.note_id_hex.empty()) {
+        std::error_code ec;
+        fs::remove(dest_path, ec);
+        throw std::runtime_error("Server response missing required X-Note-Id / X-Wrapped-Dek headers");
+    }
+    info.wrapped_dek = std::move(*wrapped);
+    return info;
+}
+
+// Lay wrapped_dek_owner cua 1 note tu server (dung khi note khong nam trong LocalVault cuc bo)
+std::optional<std::vector<std::uint8_t>> fetch_owner_wrapped_dek_from_server(
+    const ClientConfig& cfg,
+    const std::string& token,
+    const std::string& norm_note_id) {
+    auto cli = make_https_client(cfg);
+    httplib::Headers headers = {{"Authorization", "Bearer " + token}};
+    auto r = cli->Get("/api/notes", headers);
+    if (!r || r->status != 200) return std::nullopt;
+    auto j = json::parse(r->body);
+    for (const auto& n : j.value("notes", json::array())) {
+        if (n.value("note_id", "") == norm_note_id && n.contains("wrapped_dek_owner")) {
+            return from_hex(n["wrapped_dek_owner"].get<std::string>());
+        }
+    }
+    return std::nullopt;
+}
+
+// Dinh dang Safety Number 60 chu so (12 nhom 5 chu so) tu SHA-256(IdPub_A || IdPub_B)
+std::string format_safety_number_60_digits(const e2ee::RawKey& id_a, const e2ee::RawKey& id_b) {
+    std::array<std::uint8_t, 64> buf{};
+    std::copy(id_a.begin(), id_a.end(), buf.begin());
+    std::copy(id_b.begin(), id_b.end(), buf.begin() + 32);
+
+    std::array<std::uint8_t, 32> digest{};
+    unsigned int dlen = 0;
+    if (EVP_Digest(buf.data(), buf.size(), digest.data(), &dlen, EVP_sha256(), nullptr) != 1) {
+        throw std::runtime_error("SHA-256 failed");
+    }
+    // 12 nhom 5 chu so (moi nhom lay 20 bit -> mod 100000) tu 30 byte dau cua SHA-256
+    std::ostringstream oss;
+    for (int g = 0; g < 12; ++g) {
+        const std::size_t bit_pos = static_cast<std::size_t>(g) * 20;
+        const std::size_t byte_idx = bit_pos / 8;
+        const std::size_t bit_off = bit_pos % 8;
+        const std::uint32_t chunk24 =
+            (static_cast<std::uint32_t>(digest[byte_idx]) << 16) |
+            (static_cast<std::uint32_t>(digest[byte_idx + 1]) << 8) |
+            static_cast<std::uint32_t>(digest[byte_idx + 2]);
+        const std::uint32_t val20 = (chunk24 >> (4 - bit_off)) & 0xFFFFFu;
+        if (g > 0) oss << ' ';
+        oss << std::setw(5) << std::setfill('0') << (val20 % 100000u);
+    }
+    return oss.str();
+}
+
+// Doc identity_pub cong khai tu keystore.json cuc bo (khong can mat khau vi la khoa cong khai)
+std::optional<e2ee::RawKey> load_local_identity_pub(const fs::path& ks_dir) {
+    const fs::path p = ks_dir / "keystore.json";
+    if (!fs::exists(p)) return std::nullopt;
+    std::ifstream in(p);
+    if (!in) return std::nullopt;
+    try {
+        auto j = json::parse(in);
+        auto raw = from_hex(j.at("identity_pub").get<std::string>());
+        if (!raw || raw->size() != e2ee::kIdPubLen) return std::nullopt;
+        e2ee::RawKey out{};
+        std::copy(raw->begin(), raw->end(), out.begin());
+        return out;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Usage
 // ---------------------------------------------------------------------------
@@ -600,13 +825,22 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " <command> [options]\n"
         << "\nCommands:\n"
-        << "  register       Register a new user and upload E2EE keys (Identity/SPK/OPK)\n"
-        << "  login          Login and save local session (outputs access_token)\n"
-        << "  share-user     Create E2EE share for another user (Mini-X3DH + TOFU)\n"
-        << "  open           List or open/decrypt received E2EE shares\n"
-        << "  vault          Local encrypted vault (add, list, extract, remove, upload)\n"
+        << "  register [user]      Register a new user and upload E2EE keys (Identity/SPK/OPK)\n"
+        << "  login [user]         Login and save local session (outputs access_token)\n"
+        << "  logout               Revoke active JWT tokens on server and clear local session\n"
+        << "  upload <file>        Encrypt (Chunked AES-256-GCM + Adaptive Zstd) & upload note\n"
+        << "  list                 List all notes stored on server for current user\n"
+        << "  download <note_id>   Download & decrypt personal note (-o <out>)\n"
+        << "  delete <note_id>     Delete note on server (crypto-shred + revoke shares)\n"
+        << "  share-url <note_id>  Create temporary URL with Zero-Knowledge #key fragment\n"
+        << "  share-user <note_id> Create E2EE share for another user (Mini-X3DH + TOFU)\n"
+        << "  open <url|options>   Open temporary URL (<url> -o <out>) or received E2EE share\n"
+        << "  shares-list          List all URL and E2EE shares created by current user\n"
+        << "  revoke <share_id>    Immediately revoke & crypto-shred a share\n"
+        << "  verify-key <user>    Verify peer Identity Key (TOFU status & Safety Number)\n"
+        << "  vault <subcmd>       Local encrypted vault (add, list, extract, remove, upload)\n"
         << "\nCommon Options:\n"
-        << "  --host <ip>              Server host (default: 127.0.0.1)\n"
+        << "  --host <ip>              Server host (default: localhost)\n"
         << "  --port <port>            Server HTTPS port (default: 8443)\n"
         << "  --ca-cert <path>         TLS CA certificate (default: certs/ca.crt)\n"
         << "  --cert <path>            Alias for --ca-cert\n"
@@ -620,14 +854,22 @@ void print_usage(const char* prog) {
         << "  --token <jwt>            JWT access token (or env SECNOTE_TOKEN / session.json)\n"
         << "  --password <pw>          Password (or env SECNOTE_PASSWORD; prompt is safer)\n"
         << "  --fast-kdf               Use fast Argon2id params (1 MiB, t=1) for local testing\n"
+        << "  --ttl <dur>              Time-to-live (e.g. 2s, 10m, 1h, 24h, 7d, or seconds)\n"
+        << "  --max-views <n>          Maximum view count for share-url (0 = unlimited)\n"
+        << "  --require-auth           Require logged-in JWT to open share-url\n"
+        << "  --to / --target <user>   Target username for share-user\n"
+        << "  -o / --out <path>        Output file path for download / open\n"
         << "  --help, -h               Show this help\n"
         << "\nExamples:\n"
-        << "  " << prog << " register --username alice --data-dir .secnote_alice\n"
-        << "  " << prog << " login --username alice --data-dir .secnote_alice\n"
-        << "  " << prog << " vault add secret.txt --upload --data-dir .secnote_alice\n"
-        << "  " << prog << " share-user --note-id <hex> --target bob --ttl 3600 --data-dir .secnote_alice\n"
-        << "  " << prog << " open --list --data-dir .secnote_bob\n"
-        << "  " << prog << " open --share-id <id> --out decrypted.txt --data-dir .secnote_bob\n";
+        << "  " << prog << " register alice --data-dir .secnote_alice\n"
+        << "  " << prog << " login alice --data-dir .secnote_alice\n"
+        << "  " << prog << " upload secret.pdf --ttl 24h --data-dir .secnote_alice\n"
+        << "  " << prog << " list --data-dir .secnote_alice\n"
+        << "  " << prog << " download <note_id> -o restored.pdf --data-dir .secnote_alice\n"
+        << "  " << prog << " share-url <note_id> --ttl 10m --max-views 3 --require-auth\n"
+        << "  " << prog << " share-user <note_id> --to bob --ttl 1h --data-dir .secnote_alice\n"
+        << "  " << prog << " open \"https://127.0.0.1:8443/s/<token>#<key>\" -o out.pdf\n"
+        << "  " << prog << " shares-list | revoke <share_id> | verify-key bob | logout\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -748,6 +990,573 @@ int cmd_login(const ClientConfig& cfg) {
 
     std::cout << sess.access_token << "\n";
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: logout (TV4)
+// ---------------------------------------------------------------------------
+
+int cmd_logout(const ClientConfig& cfg) {
+    auto sess = load_session(cfg.session_path());
+    const std::string token = resolve_token(cfg, sess);
+    if (token.empty()) {
+        std::cerr << "No active session or JWT token found.\n";
+        return 1;
+    }
+
+    auto cli = make_https_client(cfg);
+    httplib::Headers headers = {{"Authorization", "Bearer " + token}};
+    json body = json::object();
+    if (sess && !sess->refresh_token.empty()) {
+        body["refresh_token"] = sess->refresh_token;
+    }
+
+    auto r = cli->Post("/api/auth/logout", headers, body.dump(), "application/json");
+    if (!r || r->status != 200) {
+        std::cerr << "Logout failed: " << extract_error_message(r) << "\n";
+        return 1;
+    }
+
+    std::error_code ec;
+    fs::remove(cfg.session_path(), ec);
+    std::cout << "Logged out successfully (JWT revoked on server & local session cleared).\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: upload (TV4 — Chunked AES-256-GCM + Adaptive Zstd + Stream Upload)
+// ---------------------------------------------------------------------------
+
+int cmd_upload(const ClientConfig& cfg,
+               const std::string& filepath,
+               std::optional<std::uint64_t> ttl_opt,
+               const std::string& custom_name) {
+    if (filepath.empty()) {
+        std::cerr << "Usage: secnote upload <filepath> [--ttl 24h] [--name <name>]\n";
+        return 1;
+    }
+
+    auto sess = load_session(cfg.session_path());
+    const std::string token = resolve_token(cfg, sess);
+    if (token.empty()) {
+        std::cerr << "Missing JWT token. Run 'secnote login', set SECNOTE_TOKEN, or pass --token.\n";
+        return 1;
+    }
+    const std::string username = resolve_username(cfg, sess);
+    if (username.empty()) {
+        std::cerr << "Missing username. Run 'secnote login' or pass --username.\n";
+        return 1;
+    }
+
+    std::int64_t expires_at = 0;
+    if (ttl_opt && *ttl_opt > 0) {
+        expires_at = static_cast<std::int64_t>(now_unix_u64() + *ttl_opt);
+    }
+
+    std::string pw = resolve_password(cfg, "Password (to unlock vault): ");
+    auto split_keys = derive_keys_for_user(cfg, username, sess, pw);
+    wipe_string(pw);
+
+    LocalVault vault(cfg.vault_dir(), split_keys.vault_kek.span());
+    auto entry = vault.add_file(filepath, custom_name);
+    upload_note_streaming(cfg, token, vault, entry, false, expires_at);
+
+    std::cout << "  note_id    : " << to_hex(entry.note_id) << "\n"
+              << "  filename   : " << entry.filename << "\n"
+              << "  original   : " << entry.original_bytes << " bytes\n"
+              << "  encrypted  : " << entry.stored_bytes << " bytes"
+              << (entry.compressed ? " (zstd)" : "") << "\n";
+    if (expires_at > 0) {
+        std::cout << "  expires_at : " << expires_at << "\n";
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: list (TV4)
+// ---------------------------------------------------------------------------
+
+int cmd_list(const ClientConfig& cfg) {
+    auto sess = load_session(cfg.session_path());
+    const std::string token = resolve_token(cfg, sess);
+    if (token.empty()) {
+        std::cerr << "Missing JWT token. Run 'secnote login', set SECNOTE_TOKEN, or pass --token.\n";
+        return 1;
+    }
+
+    auto cli = make_https_client(cfg);
+    auto r = cli->Get("/api/notes", {{"Authorization", "Bearer " + token}});
+    if (!r || r->status != 200) {
+        std::cerr << "Failed to list notes: " << extract_error_message(r) << "\n";
+        return 1;
+    }
+
+    auto j = json::parse(r->body);
+    const auto notes = j.value("notes", json::array());
+    if (notes.empty()) {
+        std::cout << "No notes on server.\n";
+        return 0;
+    }
+
+    std::cout << "Server notes (" << notes.size() << "):\n";
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        const auto& n = notes[i];
+        const std::int64_t exp = n.value("expires_at", 0LL);
+        std::cout << "  [" << (i + 1) << "] note_id=" << n.value("note_id", "")
+                  << "  size=" << n.value("size_bytes", 0ULL) << "B"
+                  << "  created_at=" << n.value("created_at", 0LL);
+        if (exp > 0) std::cout << "  expires_at=" << exp;
+        std::cout << "\n";
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: download (TV4)
+// ---------------------------------------------------------------------------
+
+int cmd_download(const ClientConfig& cfg,
+                 const std::string& note_id_hex,
+                 const std::optional<fs::path>& out_path_opt) {
+    if (note_id_hex.empty()) {
+        std::cerr << "Usage: secnote download <note_id> [-o <out>]\n";
+        return 1;
+    }
+
+    enc::NoteId note_id{};
+    if (!parse_note_id_hex(note_id_hex, note_id)) {
+        std::cerr << "Invalid note_id: expected 32 hex chars (16 bytes)\n";
+        return 1;
+    }
+    const std::string norm_id = to_hex(note_id);
+
+    auto sess = load_session(cfg.session_path());
+    const std::string token = resolve_token(cfg, sess);
+    if (token.empty()) {
+        std::cerr << "Missing JWT token. Run 'secnote login', set SECNOTE_TOKEN, or pass --token.\n";
+        return 1;
+    }
+    const std::string username = resolve_username(cfg, sess);
+    if (username.empty()) {
+        std::cerr << "Missing username. Run 'secnote login' or pass --username.\n";
+        return 1;
+    }
+
+    std::string pw = resolve_password(cfg, "Password (to derive VaultKEK): ");
+    auto split_keys = derive_keys_for_user(cfg, username, sess, pw);
+    wipe_string(pw);
+
+    const fs::path temp_enc = fs::temp_directory_path() /
+                              ("secnote_dl_" + norm_id + "_" + to_hex(random_bytes(4)) + ".enc");
+    struct TempGuard {
+        fs::path path;
+        ~TempGuard() {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } guard{temp_enc};
+
+    auto wrapped_dek = download_own_note_streaming(cfg, token, norm_id, temp_enc);
+
+    fs::path final_out = out_path_opt ? *out_path_opt : fs::path(norm_id + ".dec");
+    if (final_out.has_parent_path()) fs::create_directories(final_out.parent_path());
+
+    DecryptResult res = decrypt_file(temp_enc, final_out, split_keys.vault_kek.span(),
+                                     wrapped_dek, note_id);
+    if (!out_path_opt && !res.metadata.empty()) {
+        fs::path suggested = sanitize_output_filename(res.metadata, norm_id);
+        std::error_code ec;
+        if (!fs::exists(suggested, ec)) {
+            fs::rename(final_out, suggested, ec);
+            if (!ec) final_out = suggested;
+        }
+    }
+
+    std::cout << "Downloaded and decrypted note successfully!\n"
+              << "  note_id  : " << norm_id << "\n"
+              << "  metadata : " << res.metadata << "\n"
+              << "  output   : " << final_out.string() << "\n"
+              << "  bytes    : " << res.plaintext_bytes << "\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: delete (TV4)
+// ---------------------------------------------------------------------------
+
+int cmd_delete(const ClientConfig& cfg, const std::string& note_id_hex) {
+    if (note_id_hex.empty()) {
+        std::cerr << "Usage: secnote delete <note_id>\n";
+        return 1;
+    }
+
+    enc::NoteId note_id{};
+    if (!parse_note_id_hex(note_id_hex, note_id)) {
+        std::cerr << "Invalid note_id: expected 32 hex chars (16 bytes)\n";
+        return 1;
+    }
+    const std::string norm_id = to_hex(note_id);
+
+    auto sess = load_session(cfg.session_path());
+    const std::string token = resolve_token(cfg, sess);
+    if (token.empty()) {
+        std::cerr << "Missing JWT token. Run 'secnote login', set SECNOTE_TOKEN, or pass --token.\n";
+        return 1;
+    }
+
+    auto cli = make_https_client(cfg);
+    auto r = cli->Delete("/api/notes/" + norm_id, {{"Authorization", "Bearer " + token}});
+    if (!r || r->status != 200) {
+        std::cerr << "Delete failed: " << extract_error_message(r) << "\n";
+        return 1;
+    }
+
+    std::cout << "Deleted note " << norm_id
+              << " on server (crypto-shredded & active shares revoked).\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: share-url (TV4 — Zero-Knowledge Fragment URL #key)
+// ---------------------------------------------------------------------------
+
+int cmd_share_url(const ClientConfig& cfg,
+                  const std::string& note_id_hex,
+                  std::optional<std::uint64_t> expires_at_opt,
+                  std::optional<std::uint64_t> ttl_opt,
+                  std::int64_t max_views,
+                  bool require_auth) {
+    if (note_id_hex.empty()) {
+        std::cerr << "Usage: secnote share-url <note_id> [--ttl 10m] [--max-views 3] [--require-auth]\n";
+        return 1;
+    }
+
+    enc::NoteId note_id{};
+    if (!parse_note_id_hex(note_id_hex, note_id)) {
+        std::cerr << "Invalid note_id: expected 32 hex chars (16 bytes)\n";
+        return 1;
+    }
+    const std::string norm_id = to_hex(note_id);
+
+    auto sess = load_session(cfg.session_path());
+    const std::string token = resolve_token(cfg, sess);
+    if (token.empty()) {
+        std::cerr << "Missing JWT token. Run 'secnote login', set SECNOTE_TOKEN, or pass --token.\n";
+        return 1;
+    }
+    const std::string username = resolve_username(cfg, sess);
+    if (username.empty()) {
+        std::cerr << "Missing username. Run 'secnote login' or pass --username.\n";
+        return 1;
+    }
+
+    const std::int64_t now = static_cast<std::int64_t>(now_unix_u64());
+    std::int64_t expires_at = 0;
+    if (expires_at_opt) {
+        expires_at = static_cast<std::int64_t>(*expires_at_opt);
+    } else if (ttl_opt && *ttl_opt > 0) {
+        expires_at = now + static_cast<std::int64_t>(*ttl_opt);
+    } else {
+        expires_at = now + 3600;  // mac dinh 1 gio
+    }
+    if (expires_at <= now) {
+        std::cerr << "Expiration time must be in the future.\n";
+        return 1;
+    }
+
+    // 1. Dan xuat VaultKEK va lay wrapped_dek_owner (uu tien LocalVault, fallback server)
+    std::string pw = resolve_password(cfg, "Password (to unlock note DEK): ");
+    auto split_keys = derive_keys_for_user(cfg, username, sess, pw);
+    wipe_string(pw);
+
+    std::vector<std::uint8_t> wrapped_dek_owner;
+    if (fs::exists(cfg.vault_dir() / "index.sv")) {
+        LocalVault vault(cfg.vault_dir(), split_keys.vault_kek.span());
+        if (auto entry = vault.find(note_id)) {
+            wrapped_dek_owner = entry->wrapped_dek;
+        }
+    }
+    if (wrapped_dek_owner.empty()) {
+        auto remote = fetch_owner_wrapped_dek_from_server(cfg, token, norm_id);
+        if (!remote || remote->empty()) {
+            std::cerr << "Note " << norm_id << " not found in local vault or on server.\n";
+            return 1;
+        }
+        wrapped_dek_owner = std::move(*remote);
+    }
+
+    // 2. Unwrap DEK (32B) vao SecureBytes
+    auto dek_raw = unwrap_key(split_keys.vault_kek.span(), note_id, wrapped_dek_owner);
+    SecureBytes dek(dek_raw);
+    if (!dek_raw.empty()) OPENSSL_cleanse(dek_raw.data(), dek_raw.size());
+    if (dek.size() != kAesKeyLen) {
+        std::cerr << "Invalid DEK length.\n";
+        return 1;
+    }
+
+    // 3. Sinh url_key 256-bit (CSPRNG) va share_id 128-bit; boc DEK voi AAD(share_id, expires_at)
+    //    url_key chi nam trong RAM Client va se gan sau #fragment (KHONG bao gio gui len server).
+    SecureBytes url_key = random_secure(kUrlKeyLen);
+    const std::string share_id = to_hex(random_bytes(16));
+    const auto wrapped_for_url = wrap_dek_for_url(url_key.span(), dek.span(), share_id, expires_at);
+
+    json req_body = {
+        {"share_id", share_id},
+        {"note_id", norm_id},
+        {"wrapped_dek", to_hex(wrapped_for_url)},
+        {"expires_at", expires_at},
+        {"max_views", max_views},
+        {"require_auth", require_auth}
+    };
+
+    auto cli = make_https_client(cfg);
+    auto r = cli->Post("/api/shares/url",
+                       {{"Authorization", "Bearer " + token}},
+                       req_body.dump(),
+                       "application/json");
+    if (!r || r->status != 201) {
+        std::cerr << "Failed to create temporary URL: " << extract_error_message(r) << "\n";
+        return 1;
+    }
+
+    auto j = json::parse(r->body);
+    const std::string signed_token = j.at("token").get<std::string>();
+    const std::string full_url = build_temp_share_url(cfg.host, cfg.port, signed_token, url_key.span());
+
+    std::cout << "Temporary share URL created (Zero-Knowledge #fragment key):\n"
+              << "  share_id     : " << j.value("share_id", share_id) << "\n"
+              << "  note_id      : " << norm_id << "\n"
+              << "  expires_at   : " << expires_at << "\n"
+              << "  max_views    : " << (max_views == 0 ? "unlimited" : std::to_string(max_views)) << "\n"
+              << "  require_auth : " << (require_auth ? "yes" : "no") << "\n"
+              << "  url          : " << full_url << "\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: open "<temp_url>" (TV4 — Zero-Knowledge Fragment URL decrypt)
+// ---------------------------------------------------------------------------
+
+int cmd_open_url(const ClientConfig& cfg,
+                 const std::string& full_url,
+                 const std::optional<fs::path>& out_path_opt) {
+    // 1. Tach #url_key cuc bo (RFC 3986) — url_key KHONG BAO GIO duoc gui len server
+    ParsedShareUrl parsed = parse_temp_share_url(full_url);
+
+    ClientConfig url_cfg = cfg;
+    url_cfg.host = parsed.host;
+    url_cfg.port = parsed.port;
+
+    auto sess = load_session(cfg.session_path());
+    const std::string jwt_token = resolve_token(cfg, sess);
+
+    const fs::path temp_enc = fs::temp_directory_path() /
+                              ("secnote_url_" + parsed.parsed_token.share_id + "_" +
+                               to_hex(random_bytes(4)) + ".enc");
+    struct TempGuard {
+        fs::path path;
+        ~TempGuard() {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } guard{temp_enc};
+
+    // 2. Goi GET /s/<token> (+JWT neu co) va stream .enc ve tep tam
+    TempUrlDownloadInfo dl = download_temp_url_streaming(url_cfg, parsed.token, jwt_token, temp_enc);
+
+    // 3. Doi chieu metadata server tra ve voi token URL (chong server thay the share)
+    if (!dl.share_id.empty() && dl.share_id != parsed.parsed_token.share_id) {
+        std::cerr << "[SECURITY] X-Share-Id mismatch between URL token and server response.\n";
+        return 1;
+    }
+    if (dl.expires_at != 0 && dl.expires_at != parsed.parsed_token.expires_at) {
+        std::cerr << "[SECURITY] X-Expires-At mismatch between URL token and server response.\n";
+        return 1;
+    }
+
+    enc::NoteId note_id{};
+    if (!parse_note_id_hex(dl.note_id_hex, note_id)) {
+        std::cerr << "Server returned invalid X-Note-Id.\n";
+        return 1;
+    }
+
+    // 4. Mo boc DEK bang url_key + AAD(share_id || expires_at) vao SecureBytes
+    SecureBytes dek = unwrap_dek_from_url(
+        parsed.url_key.span(),
+        dl.wrapped_dek,
+        parsed.parsed_token.share_id,
+        parsed.parsed_token.expires_at);
+
+    // 5. Giai ma streaming .enc -> tep dich
+    fs::path final_out = out_path_opt ? *out_path_opt : fs::path(dl.note_id_hex + ".dec");
+    DecryptResult res = decrypt_file_with_dek(temp_enc, final_out, dek.span(), note_id);
+
+    if (!out_path_opt && !res.metadata.empty()) {
+        fs::path suggested = sanitize_output_filename(res.metadata, dl.note_id_hex);
+        std::error_code ec;
+        if (!fs::exists(suggested, ec)) {
+            fs::rename(final_out, suggested, ec);
+            if (!ec) final_out = suggested;
+        }
+    }
+
+    std::cout << "Temporary URL opened and decrypted successfully!\n"
+              << "  share_id   : " << parsed.parsed_token.share_id << "\n"
+              << "  note_id    : " << dl.note_id_hex << "\n"
+              << "  views      : " << dl.view_count
+              << (dl.max_views > 0 ? ("/" + std::to_string(dl.max_views)) : "/unlimited") << "\n"
+              << "  metadata   : " << res.metadata << "\n"
+              << "  output     : " << final_out.string() << "\n"
+              << "  bytes      : " << res.plaintext_bytes << "\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: shares-list (TV4)
+// ---------------------------------------------------------------------------
+
+int cmd_shares_list(const ClientConfig& cfg) {
+    auto sess = load_session(cfg.session_path());
+    const std::string token = resolve_token(cfg, sess);
+    if (token.empty()) {
+        std::cerr << "Missing JWT token. Run 'secnote login', set SECNOTE_TOKEN, or pass --token.\n";
+        return 1;
+    }
+
+    auto cli = make_https_client(cfg);
+    auto r = cli->Get("/api/shares/mine", {{"Authorization", "Bearer " + token}});
+    if (!r || r->status != 200) {
+        std::cerr << "Failed to list shares: " << extract_error_message(r) << "\n";
+        return 1;
+    }
+
+    auto j = json::parse(r->body);
+    const auto shares = j.value("shares", json::array());
+    if (shares.empty()) {
+        std::cout << "No shares created yet.\n";
+        return 0;
+    }
+
+    std::cout << "My shares (" << shares.size() << "):\n";
+    for (std::size_t i = 0; i < shares.size(); ++i) {
+        const auto& s = shares[i];
+        const bool revoked = s.value("revoked", false);
+        const bool expired = s.value("expired", false);
+        const bool active = s.value("active", false);
+        const std::int64_t views = s.value("view_count", 0LL);
+        const std::int64_t max_v = s.value("max_views", 0LL);
+
+        std::string status = "ACTIVE";
+        if (revoked) status = "REVOKED";
+        else if (expired) status = "EXPIRED";
+        else if (!active) status = "EXHAUSTED";
+
+        std::cout << "  [" << (i + 1) << "] share_id=" << s.value("share_id", "")
+                  << "  mode=" << s.value("mode", "")
+                  << "  note_id=" << s.value("note_id", "")
+                  << "  status=" << status;
+        if (s.value("mode", "") == "URL") {
+            std::cout << "  views=" << views << "/"
+                      << (max_v > 0 ? std::to_string(max_v) : "inf")
+                      << "  auth=" << (s.value("require_auth", false) ? "yes" : "no");
+        } else if (s.contains("target_username")) {
+            std::cout << "  to=" << s["target_username"].get<std::string>();
+        }
+        std::cout << "  expires_at=" << s.value("expires_at", 0LL) << "\n";
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: revoke (TV4)
+// ---------------------------------------------------------------------------
+
+int cmd_revoke(const ClientConfig& cfg, const std::string& share_id) {
+    if (share_id.empty()) {
+        std::cerr << "Usage: secnote revoke <share_id>\n";
+        return 1;
+    }
+
+    auto sess = load_session(cfg.session_path());
+    const std::string token = resolve_token(cfg, sess);
+    if (token.empty()) {
+        std::cerr << "Missing JWT token. Run 'secnote login', set SECNOTE_TOKEN, or pass --token.\n";
+        return 1;
+    }
+
+    auto cli = make_https_client(cfg);
+    auto r = cli->Delete("/api/shares/" + share_id, {{"Authorization", "Bearer " + token}});
+    if (!r || r->status != 200) {
+        std::cerr << "Failed to revoke share '" << share_id << "': " << extract_error_message(r) << "\n";
+        return 1;
+    }
+
+    auto j = json::parse(r->body);
+    if (j.value("already_revoked", false)) {
+        std::cout << "Share '" << share_id << "' was already revoked.\n";
+    } else {
+        std::cout << "Share '" << share_id << "' revoked and crypto-shredded immediately.\n";
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Command: verify-key (TV4 + TV3 TOFU & Safety Number)
+// ---------------------------------------------------------------------------
+
+int cmd_verify_key(const ClientConfig& cfg, const std::string& target_username, bool do_pin) {
+    if (target_username.empty()) {
+        std::cerr << "Usage: secnote verify-key <username> [--pin]\n";
+        return 1;
+    }
+
+    auto cli = make_https_client(cfg);
+    auto r = cli->Get("/api/keys/" + target_username + "/identity");
+    if (!r || r->status != 200) {
+        std::cerr << "Failed to fetch identity key for '" << target_username
+                  << "': " << extract_error_message(r) << "\n";
+        return 1;
+    }
+
+    auto j = json::parse(r->body);
+    const std::string peer_pub_hex = j.at("identity_pub").get<std::string>();
+    auto peer_pub_vec = from_hex(peer_pub_hex);
+    if (!peer_pub_vec || peer_pub_vec->size() != e2ee::kIdPubLen) {
+        std::cerr << "Server returned malformed identity_pub.\n";
+        return 1;
+    }
+    e2ee::RawKey peer_pub{};
+    std::copy(peer_pub_vec->begin(), peer_pub_vec->end(), peer_pub.begin());
+
+    auto existing = e2ee::tofu_lookup(cfg.known_hosts_path(), target_username);
+    std::string tofu_status;
+    bool mismatch = false;
+    if (!existing) {
+        if (do_pin) {
+            std::string warn;
+            e2ee::tofu_pin(cfg.known_hosts_path(), target_username, peer_pub_hex, warn);
+            tofu_status = "PINNED (newly trusted)";
+        } else {
+            tofu_status = "UNPINNED (run with --pin or share-user to trust on first use)";
+        }
+    } else if (existing->identity_pub_hex == peer_pub_hex) {
+        tofu_status = "VERIFIED (matches pinned key in known_hosts.json)";
+    } else {
+        tofu_status = "MISMATCH! Server key DIFFERS from pinned key — POSSIBLE MITM!";
+        mismatch = true;
+    }
+
+    std::cout << "Identity Key Verification for '" << target_username << "':\n"
+              << "  identity_pub (Ed25519) : " << peer_pub_hex << "\n"
+              << "  TOFU status            : " << tofu_status << "\n";
+
+    if (auto my_pub = load_local_identity_pub(cfg.keystore_dir())) {
+        std::cout << "  safety_number (60-dig) : "
+                  << format_safety_number_60_digits(*my_pub, peer_pub) << "\n"
+                  << "  safety_number (hex)    : "
+                  << e2ee::safety_number_hex(*my_pub, peer_pub) << "\n";
+    }
+    return mismatch ? 2 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1299,6 +2108,9 @@ int main(int argc, char** argv) {
         std::string target_username;
         std::optional<std::uint64_t> expires_at_opt;
         std::optional<std::uint64_t> ttl_opt;
+        std::int64_t max_views = 0;
+        bool require_auth = false;
+        bool do_pin = false;
         bool auto_upload = false;
         bool list_only = false;
         std::string share_id;
@@ -1349,7 +2161,7 @@ int main(int argc, char** argv) {
                 cfg.argon2_params = {1024, 1, 1};
             } else if (arg == "--note-id") {
                 note_id_hex = next_val();
-            } else if (arg == "--target") {
+            } else if (arg == "--target" || arg == "--to") {
                 target_username = next_val();
             } else if (arg == "--expires-at") {
                 std::uint64_t v = 0;
@@ -1358,18 +2170,33 @@ int main(int argc, char** argv) {
                 }
                 expires_at_opt = v;
             } else if (arg == "--ttl") {
+                const std::string raw_ttl = next_val();
+                if (raw_ttl == "0") {
+                    ttl_opt = 0;
+                } else {
+                    auto sec = sn::parse_duration_seconds(raw_ttl);
+                    if (!sec) {
+                        throw std::invalid_argument("Invalid --ttl (examples: 2s, 10m, 1h, 24h, 3600)");
+                    }
+                    ttl_opt = static_cast<std::uint64_t>(*sec);
+                }
+            } else if (arg == "--max-views") {
                 std::uint64_t v = 0;
                 if (!sn::cli::parse_u64_strict(next_val(), v)) {
-                    throw std::invalid_argument("Invalid --ttl");
+                    throw std::invalid_argument("Invalid --max-views (expected >= 0)");
                 }
-                ttl_opt = v;
+                max_views = static_cast<std::int64_t>(v);
+            } else if (arg == "--require-auth") {
+                require_auth = true;
+            } else if (arg == "--pin") {
+                do_pin = true;
             } else if (arg == "--upload") {
                 auto_upload = true;
             } else if (arg == "--list") {
                 list_only = true;
             } else if (arg == "--share-id") {
                 share_id = next_val();
-            } else if (arg == "--out") {
+            } else if (arg == "--out" || arg == "-o") {
                 out_path_opt = next_val();
             } else if (arg == "--name") {
                 custom_name = next_val();
@@ -1382,14 +2209,54 @@ int main(int argc, char** argv) {
 
         int rc = 0;
         if (command == "register") {
+            if (cfg.username.empty() && !positional.empty()) cfg.username = positional[0];
             rc = sn::cli::cmd_register(cfg);
         } else if (command == "login") {
+            if (cfg.username.empty() && !positional.empty()) cfg.username = positional[0];
             rc = sn::cli::cmd_login(cfg);
+        } else if (command == "logout") {
+            rc = sn::cli::cmd_logout(cfg);
+        } else if (command == "upload") {
+            const std::string filepath = positional.empty() ? std::string{} : positional[0];
+            rc = sn::cli::cmd_upload(cfg, filepath, ttl_opt, custom_name);
+        } else if (command == "list") {
+            rc = sn::cli::cmd_list(cfg);
+        } else if (command == "download") {
+            if (note_id_hex.empty() && !positional.empty()) note_id_hex = positional[0];
+            rc = sn::cli::cmd_download(cfg, note_id_hex, out_path_opt);
+        } else if (command == "delete") {
+            if (note_id_hex.empty() && !positional.empty()) note_id_hex = positional[0];
+            rc = sn::cli::cmd_delete(cfg, note_id_hex);
+        } else if (command == "share-url") {
+            if (note_id_hex.empty() && !positional.empty()) note_id_hex = positional[0];
+            rc = sn::cli::cmd_share_url(cfg, note_id_hex, expires_at_opt, ttl_opt,
+                                        max_views, require_auth);
         } else if (command == "share-user") {
+            if (note_id_hex.empty() && !positional.empty()) note_id_hex = positional[0];
             rc = sn::cli::cmd_share_user(cfg, note_id_hex, target_username,
                                          expires_at_opt, ttl_opt, auto_upload);
         } else if (command == "open") {
-            rc = sn::cli::cmd_open(cfg, list_only, share_id, out_path_opt);
+            const bool is_temp_url =
+                !positional.empty() &&
+                (positional[0].rfind("https://", 0) == 0 ||
+                 positional[0].rfind("http://", 0) == 0 ||
+                 positional[0].find('#') != std::string::npos);
+            if (is_temp_url) {
+                rc = sn::cli::cmd_open_url(cfg, positional[0], out_path_opt);
+            } else {
+                if (share_id.empty() && !list_only && !positional.empty()) {
+                    share_id = positional[0];
+                }
+                rc = sn::cli::cmd_open(cfg, list_only, share_id, out_path_opt);
+            }
+        } else if (command == "shares-list") {
+            rc = sn::cli::cmd_shares_list(cfg);
+        } else if (command == "revoke") {
+            if (share_id.empty() && !positional.empty()) share_id = positional[0];
+            rc = sn::cli::cmd_revoke(cfg, share_id);
+        } else if (command == "verify-key") {
+            if (target_username.empty() && !positional.empty()) target_username = positional[0];
+            rc = sn::cli::cmd_verify_key(cfg, target_username, do_pin);
         } else if (command == "vault") {
             std::string subcmd;
             std::vector<std::string> sub_args;

@@ -1,7 +1,4 @@
-// ============================================================================
-// bench_tv3.cpp — Benchmark A/B cho TV3: X25519 vs Classic RSA-2048
-// ============================================================================
-// Theo "Bảng Ma trận Benchmark" trong kế hoạch (TV3):
+//Benchmark A/B cho TV3: X25519 vs Classic RSA-2048
 //   Trao đổi khóa E2EE (1.000 lần)
 //     Baseline    : Classic asymmetric key exchange (DH MODP-2048 / RSA-2048)
 //     Optimized   : Mini-X3DH trên Curve25519 (X25519 + OPK)
@@ -9,10 +6,6 @@
 //
 // Lưu ý: OpenSSL 4.x đã bỏ hỗ trợ DH keygen thuần qua EVP (provider keymgmt
 // failure), nên baseline dùng RSA-2048 — cùng bậc bảo mật 112-bit với DH-2048.
-//
-// Cách chạy:
-//   bench_tv3 [--runs 1000]
-// ============================================================================
 
 #include <openssl/evp.h>
 #include <openssl/dh.h>

@@ -41,6 +41,7 @@ struct NoteRecord {
     std::vector<std::uint8_t> wrapped_dek_owner;
     std::int64_t created_at = 0;
     bool deleted = false;
+    std::int64_t expires_at = 0;               // 0 = khong het han (TV4 --ttl)
 };
 
 enum class CreateUserStatus {
@@ -111,7 +112,28 @@ public:
     std::optional<ShareRecord> find_share(std::string_view share_id);
     // Lay danh sach share nhan duoc (mode='E2EE', target_user_id=user_id, chua revoked).
     std::vector<ShareRecord> list_received_shares(std::int64_t user_id);
+    // Lay tat ca share do owner_id tao ra (URL + E2EE) cho GET /api/shares/mine (TV4).
+    std::vector<ShareRecord> list_shares_by_owner(std::int64_t owner_id);
     bool revoke_share(std::string_view share_id, std::int64_t owner_id);
+
+    // --- TV4: Atomic Single-Query Access Enforcement (Trick 4.2) ---
+    // Thuc thi duy nhat 1 lenh UPDATE ... WHERE ... RETURNING nguyen tu de tang view_count
+    // va triet tieu Race Condition TOCTOU duoi tai 50+ luong dong thoi.
+    std::optional<ShareRecord> consume_url_share_atomic(std::string_view share_id,
+                                                        std::int64_t now_unix,
+                                                        bool is_authenticated);
+    // Crypto-shred wrapped_dek & eph_pub cua 1 share (vi du ngay sau luot xem cuoi cung).
+    bool shred_share_key(std::string_view share_id);
+
+    // --- TV4: Min-Heap Reaper & Crypto-Shredding helpers (Trick 4.3) ---
+    std::vector<std::pair<std::int64_t, std::string>> list_expiring_shares();
+    std::vector<std::pair<std::int64_t, std::string>> list_expiring_notes();
+    std::optional<std::string> crypto_shred_expired_share(std::string_view share_id,
+                                                          std::int64_t now_unix);
+    bool crypto_shred_expired_note(std::string_view note_id, std::int64_t now_unix);
+    bool is_note_blob_orphan(std::string_view note_id, std::int64_t now_unix);
+    // Baseline helper (O(N) full scan) phuc vu benchmark so sanh Polling vs Min-Heap Reaper.
+    std::size_t sweep_expired_shares_full_scan(std::int64_t now_unix);
 
     // Kiem tra trang thai WAL mode (phuc vu unit test & chan doan).
     std::string journal_mode();

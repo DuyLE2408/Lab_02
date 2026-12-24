@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 namespace sn {
 
@@ -88,7 +89,40 @@ NoteRecord read_note_row(sqlite3_stmt* stmt) {
     n.wrapped_dek_owner = col_blob(stmt, 4);
     n.created_at = sqlite3_column_int64(stmt, 5);
     n.deleted = sqlite3_column_int(stmt, 6) != 0;
+    n.expires_at = sqlite3_column_int64(stmt, 7);
     return n;
+}
+
+ShareRecord read_share_row(sqlite3_stmt* stmt) {
+    ShareRecord s;
+    s.share_id = col_text(stmt, 0);
+    s.note_id = col_text(stmt, 1);
+    s.owner_id = sqlite3_column_int64(stmt, 2);
+    s.mode = col_text(stmt, 3);
+    if (sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
+        s.target_user_id = sqlite3_column_int64(stmt, 4);
+    }
+    s.wrapped_dek = col_blob(stmt, 5);
+    s.eph_pub = col_blob(stmt, 6);
+    if (sqlite3_column_type(stmt, 7) != SQLITE_NULL) {
+        s.opk_id = col_text(stmt, 7);
+    }
+    s.require_auth = sqlite3_column_int(stmt, 8) != 0;
+    s.expires_at = sqlite3_column_int64(stmt, 9);
+    s.max_views = sqlite3_column_int64(stmt, 10);
+    s.view_count = sqlite3_column_int64(stmt, 11);
+    s.revoked = sqlite3_column_int(stmt, 12) != 0;
+    return s;
+}
+
+int step_with_busy_retry(sqlite3_stmt* stmt, int max_retries = 100) {
+    for (int attempt = 0; attempt < max_retries; ++attempt) {
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_BUSY && rc != SQLITE_LOCKED) return rc;
+        sqlite3_reset(stmt);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1 + (attempt % 5)));
+    }
+    return sqlite3_step(stmt);
 }
 
 } // namespace
@@ -264,6 +298,36 @@ void Database::run_migrations(sqlite3* db) {
             sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
             throw;
         }
+        current_ver = 1;
+    }
+
+    if (current_ver < 2) {
+        exec_sql(db, "BEGIN IMMEDIATE;");
+        try {
+            // TV4 migration v2: ho tro TTL cho note (upload --ttl) + index cho /api/shares/mine
+            exec_sql(db, R"SQL(
+                ALTER TABLE notes ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+                CREATE INDEX IF NOT EXISTS idx_notes_expires
+                    ON notes(expires_at, deleted);
+                CREATE INDEX IF NOT EXISTS idx_share_links_owner
+                    ON share_links(owner_id);
+            )SQL");
+
+            sqlite3_stmt* ins = nullptr;
+            if (sqlite3_prepare_v2(db, "INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?);",
+                                   -1, &ins, nullptr) != SQLITE_OK) {
+                throw std::runtime_error("migration v2 insert prepare failed");
+            }
+            sqlite3_bind_int64(ins, 1, now_unix());
+            const int rc = sqlite3_step(ins);
+            sqlite3_finalize(ins);
+            if (rc != SQLITE_DONE) throw std::runtime_error("migration v2 insert step failed");
+
+            exec_sql(db, "COMMIT;");
+        } catch (...) {
+            sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+            throw;
+        }
     }
 }
 
@@ -369,8 +433,8 @@ std::optional<UserRecord> Database::find_user_by_id(std::int64_t id) {
 bool Database::create_note(const NoteRecord& note) {
     auto lease = acquire();
     static constexpr const char* kSql =
-        "INSERT INTO notes(note_id, owner_id, blob_path, size_bytes, wrapped_dek_owner, created_at, deleted) "
-        "VALUES (?, ?, ?, ?, ?, ?, 0);";
+        "INSERT INTO notes(note_id, owner_id, blob_path, size_bytes, wrapped_dek_owner, created_at, deleted, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 0, ?);";
 
     sqlite3_stmt* stmt = lease.prepare_cached(kSql);
     StmtResetGuard guard{stmt};
@@ -381,8 +445,9 @@ bool Database::create_note(const NoteRecord& note) {
     sqlite3_bind_int64(stmt, 4, static_cast<std::int64_t>(note.size_bytes));
     bind_blob(stmt, 5, note.wrapped_dek_owner);
     sqlite3_bind_int64(stmt, 6, note.created_at > 0 ? note.created_at : now_unix());
+    sqlite3_bind_int64(stmt, 7, note.expires_at);
 
-    const int rc = sqlite3_step(stmt);
+    const int rc = step_with_busy_retry(stmt);
     if (rc == SQLITE_DONE) return true;
     if (rc == SQLITE_CONSTRAINT) return false;
     throw std::runtime_error(std::string("create_note failed: ") + sqlite3_errmsg(lease.db()));
@@ -391,12 +456,14 @@ bool Database::create_note(const NoteRecord& note) {
 std::vector<NoteRecord> Database::list_notes_by_owner(std::int64_t owner_id) {
     auto lease = acquire();
     static constexpr const char* kSql =
-        "SELECT note_id, owner_id, blob_path, size_bytes, wrapped_dek_owner, created_at, deleted "
-        "FROM notes WHERE owner_id = ? AND deleted = 0 ORDER BY created_at DESC;";
+        "SELECT note_id, owner_id, blob_path, size_bytes, wrapped_dek_owner, created_at, deleted, expires_at "
+        "FROM notes WHERE owner_id = ? AND deleted = 0 AND (expires_at = 0 OR expires_at > ?) "
+        "ORDER BY created_at DESC;";
 
     sqlite3_stmt* stmt = lease.prepare_cached(kSql);
     StmtResetGuard guard{stmt};
     sqlite3_bind_int64(stmt, 1, owner_id);
+    sqlite3_bind_int64(stmt, 2, now_unix());
 
     std::vector<NoteRecord> out;
     while (true) {
@@ -415,12 +482,13 @@ std::vector<NoteRecord> Database::list_notes_by_owner(std::int64_t owner_id) {
 std::optional<NoteRecord> Database::find_note(std::string_view note_id) {
     auto lease = acquire();
     static constexpr const char* kSql =
-        "SELECT note_id, owner_id, blob_path, size_bytes, wrapped_dek_owner, created_at, deleted "
-        "FROM notes WHERE note_id = ? AND deleted = 0;";
+        "SELECT note_id, owner_id, blob_path, size_bytes, wrapped_dek_owner, created_at, deleted, expires_at "
+        "FROM notes WHERE note_id = ? AND deleted = 0 AND (expires_at = 0 OR expires_at > ?);";
 
     sqlite3_stmt* stmt = lease.prepare_cached(kSql);
     StmtResetGuard guard{stmt};
     sqlite3_bind_text(stmt, 1, note_id.data(), static_cast<int>(note_id.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now_unix());
 
     const int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) return read_note_row(stmt);
@@ -601,10 +669,8 @@ bool Database::create_share(const ShareRecord& share) {
     } else {
         sqlite3_bind_null(stmt, 5);
     }
-    sqlite3_bind_blob(stmt, 6, share.wrapped_dek.data(),
-                      static_cast<int>(share.wrapped_dek.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_blob(stmt, 7, share.eph_pub.data(),
-                      static_cast<int>(share.eph_pub.size()), SQLITE_TRANSIENT);
+    bind_optional_blob(stmt, 6, share.wrapped_dek);
+    bind_optional_blob(stmt, 7, share.eph_pub);
     if (!share.opk_id.empty()) {
         sqlite3_bind_text(stmt, 8, share.opk_id.data(), static_cast<int>(share.opk_id.size()),
                           SQLITE_TRANSIENT);
@@ -614,7 +680,8 @@ bool Database::create_share(const ShareRecord& share) {
     sqlite3_bind_int(stmt, 9, share.require_auth ? 1 : 0);
     sqlite3_bind_int64(stmt, 10, share.expires_at);
     sqlite3_bind_int64(stmt, 11, share.max_views);
-    const int rc = sqlite3_step(stmt);
+    const int rc = step_with_busy_retry(stmt);
+    if (rc == SQLITE_CONSTRAINT) return false;
     if (rc != SQLITE_DONE) {
         throw std::runtime_error(std::string("create_share failed: ") +
                                  sqlite3_errmsg(lease.db()));
@@ -633,27 +700,7 @@ std::optional<ShareRecord> Database::find_share(std::string_view share_id) {
     sqlite3_bind_text(stmt, 1, share_id.data(), static_cast<int>(share_id.size()),
                       SQLITE_TRANSIENT);
     const int rc = sqlite3_step(stmt);
-    if (rc == SQLITE_ROW) {
-        ShareRecord s;
-        s.share_id = col_text(stmt, 0);
-        s.note_id = col_text(stmt, 1);
-        s.owner_id = sqlite3_column_int64(stmt, 2);
-        s.mode = col_text(stmt, 3);
-        if (sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
-            s.target_user_id = sqlite3_column_int64(stmt, 4);
-        }
-        s.wrapped_dek = col_blob(stmt, 5);
-        s.eph_pub = col_blob(stmt, 6);
-        if (sqlite3_column_type(stmt, 7) != SQLITE_NULL) {
-            s.opk_id = col_text(stmt, 7);
-        }
-        s.require_auth = sqlite3_column_int(stmt, 8) != 0;
-        s.expires_at = sqlite3_column_int64(stmt, 9);
-        s.max_views = sqlite3_column_int64(stmt, 10);
-        s.view_count = sqlite3_column_int64(stmt, 11);
-        s.revoked = sqlite3_column_int(stmt, 12) != 0;
-        return s;
-    }
+    if (rc == SQLITE_ROW) return read_share_row(stmt);
     if (rc == SQLITE_DONE) return std::nullopt;
     throw std::runtime_error(std::string("find_share failed: ") +
                              sqlite3_errmsg(lease.db()));
@@ -673,25 +720,7 @@ std::vector<ShareRecord> Database::list_received_shares(std::int64_t user_id) {
     while (true) {
         const int rc = sqlite3_step(stmt);
         if (rc == SQLITE_ROW) {
-            ShareRecord s;
-            s.share_id = col_text(stmt, 0);
-            s.note_id = col_text(stmt, 1);
-            s.owner_id = sqlite3_column_int64(stmt, 2);
-            s.mode = col_text(stmt, 3);
-            if (sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
-                s.target_user_id = sqlite3_column_int64(stmt, 4);
-            }
-            s.wrapped_dek = col_blob(stmt, 5);
-            s.eph_pub = col_blob(stmt, 6);
-            if (sqlite3_column_type(stmt, 7) != SQLITE_NULL) {
-                s.opk_id = col_text(stmt, 7);
-            }
-            s.require_auth = sqlite3_column_int(stmt, 8) != 0;
-            s.expires_at = sqlite3_column_int64(stmt, 9);
-            s.max_views = sqlite3_column_int64(stmt, 10);
-            s.view_count = sqlite3_column_int64(stmt, 11);
-            s.revoked = sqlite3_column_int(stmt, 12) != 0;
-            out.push_back(std::move(s));
+            out.push_back(read_share_row(stmt));
         } else if (rc == SQLITE_DONE) {
             break;
         } else {
@@ -702,22 +731,273 @@ std::vector<ShareRecord> Database::list_received_shares(std::int64_t user_id) {
     return out;
 }
 
+std::vector<ShareRecord> Database::list_shares_by_owner(std::int64_t owner_id) {
+    auto lease = acquire();
+    std::vector<ShareRecord> out;
+    static constexpr const char* kSelectMineSql =
+        "SELECT share_id, note_id, owner_id, mode, target_user_id, wrapped_dek, eph_pub, "
+        "       opk_id, require_auth, expires_at, max_views, view_count, revoked "
+        "FROM share_links WHERE owner_id = ? ORDER BY expires_at DESC, share_id ASC;";
+    sqlite3_stmt* stmt = lease.prepare_cached(kSelectMineSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_int64(stmt, 1, owner_id);
+    while (true) {
+        const int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            out.push_back(read_share_row(stmt));
+        } else if (rc == SQLITE_DONE) {
+            break;
+        } else {
+            throw std::runtime_error(std::string("list_shares_by_owner failed: ") +
+                                     sqlite3_errmsg(lease.db()));
+        }
+    }
+    return out;
+}
+
 bool Database::revoke_share(std::string_view share_id, std::int64_t owner_id) {
     auto lease = acquire();
     static constexpr const char* kRevokeShareSql =
-        "UPDATE share_links SET revoked = 1, wrapped_dek = NULL "
+        "UPDATE share_links SET revoked = 1, wrapped_dek = NULL, eph_pub = NULL "
         "WHERE share_id = ? AND owner_id = ? AND revoked = 0;";
     sqlite3_stmt* stmt = lease.prepare_cached(kRevokeShareSql);
     StmtResetGuard guard{stmt};
     sqlite3_bind_text(stmt, 1, share_id.data(), static_cast<int>(share_id.size()),
                       SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2, owner_id);
-    const int rc = sqlite3_step(stmt);
+    const int rc = step_with_busy_retry(stmt);
     if (rc != SQLITE_DONE) {
         throw std::runtime_error(std::string("revoke_share failed: ") +
                                  sqlite3_errmsg(lease.db()));
     }
     return sqlite3_changes(lease.db()) > 0;
+}
+
+// ============================================================================
+// TV4: Atomic Single-Query Access Enforcement (Trick 4.2) & Reaper (Trick 4.3)
+// ============================================================================
+
+std::optional<ShareRecord> Database::consume_url_share_atomic(std::string_view share_id,
+                                                              std::int64_t now_ts,
+                                                              bool is_authenticated) {
+    auto lease = acquire();
+    static constexpr const char* kAtomicConsumeSql =
+        "UPDATE share_links "
+        "SET view_count = view_count + 1 "
+        "WHERE share_id = ? "
+        "  AND mode = 'URL' "
+        "  AND revoked = 0 "
+        "  AND expires_at > ? "
+        "  AND (max_views = 0 OR view_count < max_views) "
+        "  AND (require_auth = 0 OR ? = 1) "
+        "  AND wrapped_dek IS NOT NULL "
+        "RETURNING share_id, note_id, owner_id, mode, target_user_id, wrapped_dek, eph_pub, "
+        "          opk_id, require_auth, expires_at, max_views, view_count, revoked;";
+
+    sqlite3_stmt* stmt = lease.prepare_cached(kAtomicConsumeSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_text(stmt, 1, share_id.data(), static_cast<int>(share_id.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now_ts);
+    sqlite3_bind_int(stmt, 3, is_authenticated ? 1 : 0);
+
+    const int rc = step_with_busy_retry(stmt);
+    if (rc == SQLITE_ROW) {
+        ShareRecord rec = read_share_row(stmt);
+        // Step lan nua den SQLITE_DONE de hoan tat lenh UPDATE ... RETURNING truoc khi reset
+        while (sqlite3_step(stmt) == SQLITE_ROW) {}
+        return rec;
+    }
+    if (rc == SQLITE_DONE) return std::nullopt;
+    throw std::runtime_error(std::string("consume_url_share_atomic failed: ") +
+                             sqlite3_errmsg(lease.db()));
+}
+
+bool Database::shred_share_key(std::string_view share_id) {
+    auto lease = acquire();
+    static constexpr const char* kShredSql =
+        "UPDATE share_links SET wrapped_dek = NULL, eph_pub = NULL "
+        "WHERE share_id = ? AND (wrapped_dek IS NOT NULL OR eph_pub IS NOT NULL);";
+    sqlite3_stmt* stmt = lease.prepare_cached(kShredSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_text(stmt, 1, share_id.data(), static_cast<int>(share_id.size()),
+                      SQLITE_TRANSIENT);
+    const int rc = step_with_busy_retry(stmt);
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("shred_share_key failed: ") +
+                                 sqlite3_errmsg(lease.db()));
+    }
+    return sqlite3_changes(lease.db()) > 0;
+}
+
+std::vector<std::pair<std::int64_t, std::string>> Database::list_expiring_shares() {
+    auto lease = acquire();
+    std::vector<std::pair<std::int64_t, std::string>> out;
+    static constexpr const char* kSql =
+        "SELECT expires_at, share_id FROM share_links "
+        "WHERE expires_at > 0 AND (revoked = 0 OR wrapped_dek IS NOT NULL);";
+    sqlite3_stmt* stmt = lease.prepare_cached(kSql);
+    StmtResetGuard guard{stmt};
+    while (true) {
+        const int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            out.emplace_back(sqlite3_column_int64(stmt, 0), col_text(stmt, 1));
+        } else if (rc == SQLITE_DONE) {
+            break;
+        } else {
+            throw std::runtime_error(std::string("list_expiring_shares failed: ") +
+                                     sqlite3_errmsg(lease.db()));
+        }
+    }
+    return out;
+}
+
+std::vector<std::pair<std::int64_t, std::string>> Database::list_expiring_notes() {
+    auto lease = acquire();
+    std::vector<std::pair<std::int64_t, std::string>> out;
+    static constexpr const char* kSql =
+        "SELECT expires_at, note_id FROM notes WHERE expires_at > 0 AND deleted = 0;";
+    sqlite3_stmt* stmt = lease.prepare_cached(kSql);
+    StmtResetGuard guard{stmt};
+    while (true) {
+        const int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            out.emplace_back(sqlite3_column_int64(stmt, 0), col_text(stmt, 1));
+        } else if (rc == SQLITE_DONE) {
+            break;
+        } else {
+            throw std::runtime_error(std::string("list_expiring_notes failed: ") +
+                                     sqlite3_errmsg(lease.db()));
+        }
+    }
+    return out;
+}
+
+std::optional<std::string> Database::crypto_shred_expired_share(std::string_view share_id,
+                                                                std::int64_t now_ts) {
+    auto lease = acquire();
+    static constexpr const char* kSql =
+        "UPDATE share_links "
+        "SET wrapped_dek = NULL, eph_pub = NULL, revoked = 1 "
+        "WHERE share_id = ? AND expires_at > 0 AND expires_at <= ? "
+        "  AND (wrapped_dek IS NOT NULL OR revoked = 0) "
+        "RETURNING note_id;";
+    sqlite3_stmt* stmt = lease.prepare_cached(kSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_text(stmt, 1, share_id.data(), static_cast<int>(share_id.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now_ts);
+
+    const int rc = step_with_busy_retry(stmt);
+    if (rc == SQLITE_ROW) {
+        std::string note_id = col_text(stmt, 0);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {}
+        return note_id;
+    }
+    if (rc == SQLITE_DONE) return std::nullopt;
+    throw std::runtime_error(std::string("crypto_shred_expired_share failed: ") +
+                             sqlite3_errmsg(lease.db()));
+}
+
+bool Database::crypto_shred_expired_note(std::string_view note_id, std::int64_t now_ts) {
+    auto lease = acquire();
+    exec_sql(lease.db(), "BEGIN IMMEDIATE;");
+    try {
+        static constexpr const char* kNoteSql =
+            "UPDATE notes SET deleted = 1, wrapped_dek_owner = X'' "
+            "WHERE note_id = ? AND expires_at > 0 AND expires_at <= ? AND deleted = 0;";
+        int changed = 0;
+        {
+            sqlite3_stmt* stmt = lease.prepare_cached(kNoteSql);
+            StmtResetGuard guard{stmt};
+            sqlite3_bind_text(stmt, 1, note_id.data(), static_cast<int>(note_id.size()),
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 2, now_ts);
+            const int rc = sqlite3_step(stmt);
+            if (rc != SQLITE_DONE) {
+                throw std::runtime_error(std::string("crypto_shred_expired_note failed: ") +
+                                         sqlite3_errmsg(lease.db()));
+            }
+            changed = sqlite3_changes(lease.db());
+        }
+        if (changed > 0) {
+            static constexpr const char* kShareSql =
+                "UPDATE share_links SET revoked = 1, wrapped_dek = NULL, eph_pub = NULL "
+                "WHERE note_id = ?;";
+            sqlite3_stmt* stmt = lease.prepare_cached(kShareSql);
+            StmtResetGuard guard{stmt};
+            sqlite3_bind_text(stmt, 1, note_id.data(), static_cast<int>(note_id.size()),
+                              SQLITE_TRANSIENT);
+            const int rc = sqlite3_step(stmt);
+            if (rc != SQLITE_DONE) {
+                throw std::runtime_error(std::string("crypto_shred_expired_note shares failed: ") +
+                                         sqlite3_errmsg(lease.db()));
+            }
+        }
+        exec_sql(lease.db(), "COMMIT;");
+        return changed > 0;
+    } catch (...) {
+        sqlite3_exec(lease.db(), "ROLLBACK;", nullptr, nullptr, nullptr);
+        throw;
+    }
+}
+
+bool Database::is_note_blob_orphan(std::string_view note_id, std::int64_t now_ts) {
+    auto lease = acquire();
+    // 1. Kiem tra note co con hoat dong khong
+    static constexpr const char* kNoteSql =
+        "SELECT deleted, expires_at FROM notes WHERE note_id = ?;";
+    {
+        sqlite3_stmt* stmt = lease.prepare_cached(kNoteSql);
+        StmtResetGuard guard{stmt};
+        sqlite3_bind_text(stmt, 1, note_id.data(), static_cast<int>(note_id.size()),
+                          SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            const bool deleted = sqlite3_column_int(stmt, 0) != 0;
+            const std::int64_t exp = sqlite3_column_int64(stmt, 1);
+            const bool expired = (exp > 0 && exp <= now_ts);
+            if (!deleted && !expired) return false;
+        } else if (rc != SQLITE_DONE) {
+            throw std::runtime_error(std::string("is_note_blob_orphan note check failed: ") +
+                                     sqlite3_errmsg(lease.db()));
+        }
+    }
+
+    // 2. Kiem tra con share_link nao dang hoat dong tham chieu den note nay khong
+    static constexpr const char* kRefSql =
+        "SELECT COUNT(*) FROM share_links "
+        "WHERE note_id = ? AND revoked = 0 AND wrapped_dek IS NOT NULL "
+        "  AND (expires_at = 0 OR expires_at > ?);";
+    sqlite3_stmt* stmt = lease.prepare_cached(kRefSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_text(stmt, 1, note_id.data(), static_cast<int>(note_id.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now_ts);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        return sqlite3_column_int64(stmt, 0) == 0;
+    }
+    throw std::runtime_error(std::string("is_note_blob_orphan share check failed: ") +
+                             sqlite3_errmsg(lease.db()));
+}
+
+std::size_t Database::sweep_expired_shares_full_scan(std::int64_t now_ts) {
+    auto lease = acquire();
+    static constexpr const char* kSql =
+        "UPDATE share_links "
+        "SET wrapped_dek = NULL, eph_pub = NULL, revoked = 1 "
+        "WHERE expires_at > 0 AND expires_at <= ? "
+        "  AND (wrapped_dek IS NOT NULL OR revoked = 0);";
+    sqlite3_stmt* stmt = lease.prepare_cached(kSql);
+    StmtResetGuard guard{stmt};
+    sqlite3_bind_int64(stmt, 1, now_ts);
+    const int rc = step_with_busy_retry(stmt);
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("sweep_expired_shares_full_scan failed: ") +
+                                 sqlite3_errmsg(lease.db()));
+    }
+    return static_cast<std::size_t>(sqlite3_changes(lease.db()));
 }
 
 } // namespace sn

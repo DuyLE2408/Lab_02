@@ -1,6 +1,3 @@
-// Benchmark A/B cho TV1. Chay:  bench_tv1 all [--mem-mb 200] [--share-mb 50] [--comp-mb 20]
-//                                              [--text file.txt] [--pdf file.pdf] [--packed file.docx|zip|jpg] [--runs 3] [--tmp D:/thu_muc_tam]
-// Tra ve bang Markdown de dan vao bao cao. RAM dinh duoc do trong tien trinh con rieng cho tung phuong an.
 #ifdef _WIN32
 #  define NOMINMAX
 #  include <windows.h>

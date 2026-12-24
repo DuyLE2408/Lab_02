@@ -1,17 +1,33 @@
+# Build & compiled binaries
 build/
+*.o
+*.obj
+*.a
+*.exe
+
+# Local runtime data, keys, certificates & secrets
 certs/
 data/
-project_02_report/report_tv2.md
-project_02_report/report_tv2.pdf
-*.o
-*.exe
+.secnote/
+.env
 *.db
 *.db-wal
 *.db-shm
 *.enc
+*.part
 *.pem
 *.key
-.env
+*.crt
+*.log
 known_hosts.json
+session.json
+
+# Large generated test files & submission archives
+sample_50mb.bin
+*.zip
+
+# Draft reports & IDE config
+project_02_report/report_tv2.md
+project_02_report/report_tv2.pdf
 .vscode/
 .idea/

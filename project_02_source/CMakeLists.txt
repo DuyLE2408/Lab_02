@@ -15,7 +15,7 @@ find_package(GTest QUIET)
 find_library(ZSTD_LIB zstd REQUIRED)
 find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
 
-# ---------------- libcrypto_core (TV1 + TV2 + TV3) ----------------
+# ---------------- libcrypto_core (TV1 + TV2 + TV3 + TV4) ----------------
 add_library(crypto_core STATIC
   src/common/random.cpp
   src/common/hkdf.cpp
@@ -26,6 +26,7 @@ add_library(crypto_core STATIC
   src/common/file_crypto.cpp
   src/common/zstd_stream.cpp
   src/common/e2ee_core.cpp
+  src/common/url_share.cpp
 )
 target_include_directories(crypto_core PUBLIC include)
 target_include_directories(crypto_core PUBLIC ${ZSTD_INCLUDE_DIR})
@@ -41,12 +42,13 @@ add_library(storage_core STATIC
 )
 target_link_libraries(storage_core PUBLIC crypto_core nlohmann_json::nlohmann_json)
 
-# ---------------- server_core & server (TV2: TLS 1.3, Auth, Ed25519 JWT, SQLite WAL) ----------------
+# ---------------- server_core & server (TV2 + TV3 + TV4) ----------------
 if(SQLite3_FOUND)
   add_library(server_core STATIC
     src/server/jwt.cpp
     src/server/rate_limiter.cpp
     src/server/database.cpp
+    src/server/reaper.cpp
     src/server/server.cpp
   )
   target_compile_definitions(server_core PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -98,7 +100,15 @@ if(GTest_FOUND AND SQLite3_FOUND AND EXISTS ${TEST_DIR}/test_auth.cpp AND EXISTS
   add_test(NAME auth_and_server COMMAND tests_tv2)
 endif()
 
-# ---------------- client CLI: secnote (TV3: E2EE share-user, open, vault) ----------------
+if(GTest_FOUND AND SQLite3_FOUND AND EXISTS ${TEST_DIR}/test_access_control.cpp)
+  add_executable(tests_tv4
+    ${TEST_DIR}/test_access_control.cpp
+  )
+  target_link_libraries(tests_tv4 PRIVATE server_core storage_core crypto_core GTest::gtest GTest::gtest_main)
+  add_test(NAME access_control COMMAND tests_tv4)
+endif()
+
+# ---------------- client CLI: secnote (TV3 E2EE + TV4 Unified CLI) ----------------
 add_executable(secnote src/client/main.cpp)
 target_compile_definitions(secnote PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
 target_include_directories(secnote PRIVATE include)
@@ -136,4 +146,11 @@ set(BENCH_TV3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/scripts/bench_t
 if(EXISTS ${BENCH_TV3_SRC})
   add_executable(bench_tv3 ${BENCH_TV3_SRC})
   target_link_libraries(bench_tv3 PRIVATE crypto_core)
+endif()
+
+# ---------------- Benchmark TV4 (khong nam trong ctest) ----------------
+set(BENCH_TV4_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../project_02_test/scripts/bench_tv4.cpp)
+if(SQLite3_FOUND AND EXISTS ${BENCH_TV4_SRC})
+  add_executable(bench_tv4 ${BENCH_TV4_SRC})
+  target_link_libraries(bench_tv4 PRIVATE server_core storage_core crypto_core)
 endif()
